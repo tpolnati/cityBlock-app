@@ -20,11 +20,13 @@ Design notes
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
 import geopandas as gpd
 import osmnx as ox
+from osmnx._errors import InsufficientResponseError
 import streamlit as st
 
 # ---------------------------------------------------------------------------
@@ -36,6 +38,25 @@ ox.settings.use_cache = True
 ox.settings.log_console = False
 # Be a little patient: dense urban queries can take a while on Overpass.
 ox.settings.requests_timeout = 180
+
+# Public Overpass servers, tried in order. The main server is often busy or
+# rate-limits shared cloud IPs (e.g. Streamlit Community Cloud); when that
+# happens it can still answer "200 OK" with a timeout remark and *zero*
+# elements, which osmnx reports exactly like a genuinely empty area. Falling
+# back to mirrors turns those silent failures into successful fetches.
+OVERPASS_ENDPOINTS = [
+    "https://overpass-api.de/api",
+    "https://overpass.private.coffee/api",
+    "https://overpass.kumi.systems/api",
+    "https://maps.mail.ru/osm/tools/overpass/api",
+]
+# osmnx settings are process-global; serialise fetches so concurrent sessions
+# don't flip the endpoint under each other.
+_OVERPASS_LOCK = threading.Lock()
+
+
+class OverpassUnavailableError(RuntimeError):
+    """Every Overpass server failed (busy, rate-limited or unreachable)."""
 
 
 # OSM tag filters for each feature layer. Kept deliberately *broad* — per the
@@ -184,27 +205,59 @@ def geocode_location(query: str) -> tuple[float, float]:
 # ---------------------------------------------------------------------------
 # Low-level single-layer fetch (not cached on its own; called by fetch_map_data)
 # ---------------------------------------------------------------------------
-def _fetch_features(lat: float, lon: float, radius_m: float, tags: dict) -> gpd.GeoDataFrame:
-    """Fetch one feature layer as a GeoDataFrame in EPSG:4326.
-
-    Returns an empty GeoDataFrame (never raises) so a single missing layer can't
-    sink the whole fetch.
-    """
-    try:
-        gdf = ox.features_from_point((lat, lon), tags=tags, dist=radius_m)
-    except Exception:  # noqa: BLE001 - e.g. osmnx InsufficientResponseError in rural areas
-        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-
+def _clean(gdf) -> gpd.GeoDataFrame:
     if gdf is None or gdf.empty:
         return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-
-    # Drop rows with no geometry; keep the index for traceability.
     gdf = gdf[~gdf.geometry.isna()].copy()
     # osmnx/Overpass can emit duplicate column labels; drop them so downstream
     # scalar lookups never return a Series.
     if gdf.columns.duplicated().any():
         gdf = gdf.loc[:, ~gdf.columns.duplicated()]
     return gdf
+
+
+def _fetch_features(lat: float, lon: float, radius_m: float, tags: dict, *,
+                    expect_data: bool = False) -> tuple[gpd.GeoDataFrame, str | None]:
+    """Fetch one feature layer (EPSG:4326), falling back across Overpass mirrors.
+
+    Returns ``(gdf, error)``. ``error`` is None on success (including a
+    genuinely empty area) and a short message when every server failed.
+
+    ``expect_data``: an empty answer is treated as suspicious (a busy server can
+    reply with a timeout remark and no elements) and the next mirror is tried
+    before concluding the area really is empty. Used for buildings.
+    """
+    errors: list[str] = []
+    empty_answers = 0
+    with _OVERPASS_LOCK:
+        for url in OVERPASS_ENDPOINTS:
+            ox.settings.overpass_url = url
+            # Only the main server exposes /status for osmnx's rate-limit pause.
+            ox.settings.overpass_rate_limit = url == OVERPASS_ENDPOINTS[0]
+            host = url.split("/")[2]
+            try:
+                gdf = ox.features_from_point((lat, lon), tags=tags, dist=radius_m)
+            except InsufficientResponseError:
+                empty_answers += 1
+                if expect_data:
+                    errors.append(f"{host}: empty/timed-out response")
+                    continue
+                return _clean(None), None
+            except Exception as exc:  # noqa: BLE001 - network, HTTP 429/5xx, bad JSON
+                errors.append(f"{host}: {type(exc).__name__}")
+                continue
+            finally:
+                ox.settings.overpass_url = OVERPASS_ENDPOINTS[0]
+                ox.settings.overpass_rate_limit = True
+            gdf = _clean(gdf)
+            if gdf.empty and expect_data:
+                empty_answers += 1
+                continue
+            return gdf, None
+    # Every server said "nothing here": believe it (e.g. open countryside).
+    if empty_answers == len(OVERPASS_ENDPOINTS):
+        return _clean(None), None
+    return _clean(None), "; ".join(errors) or "no response"
 
 
 def _project(gdf: gpd.GeoDataFrame, utm_crs: str) -> gpd.GeoDataFrame:
@@ -231,11 +284,27 @@ def fetch_map_data(lat: float, lon: float, radius_m: float) -> MapData:
     utm_crs = utm_crs_from_latlon(lat, lon)
     notes: list[str] = []
 
-    buildings_ll = _fetch_features(lat, lon, radius_m, BUILDING_TAGS)
-    water_ll = _fetch_features(lat, lon, radius_m, WATER_TAGS)
-    roads_ll = _fetch_features(lat, lon, radius_m, ROAD_TAGS)
-    parks_ll = _fetch_features(lat, lon, radius_m, PARK_TAGS)
-    attractions_ll = _fetch_features(lat, lon, radius_m, ATTRACTION_TAGS)
+    buildings_ll, b_err = _fetch_features(lat, lon, radius_m, BUILDING_TAGS, expect_data=True)
+    if b_err:
+        # Raising (rather than returning empty data) keeps the failure OUT of
+        # st.cache_data, so simply clicking Fetch again retries the servers.
+        raise OverpassUnavailableError(
+            "Couldn't download building data: the OpenStreetMap (Overpass) servers "
+            "are busy or rate-limiting right now. This is temporary — wait a minute "
+            f"and click Fetch again, or try a smaller radius. (Details: {b_err})"
+        )
+    water_ll, w_err = _fetch_features(lat, lon, radius_m, WATER_TAGS)
+    roads_ll, r_err = _fetch_features(lat, lon, radius_m, ROAD_TAGS)
+    parks_ll, p_err = _fetch_features(lat, lon, radius_m, PARK_TAGS)
+    attractions_ll, a_err = _fetch_features(lat, lon, radius_m, ATTRACTION_TAGS)
+    failed = [name for name, err in (("water", w_err), ("roads", r_err), ("parks", p_err),
+                                      ("attractions", a_err)) if err]
+    if failed:
+        raise OverpassUnavailableError(
+            f"Buildings downloaded, but the {', '.join(failed)} layer(s) failed because "
+            "the OpenStreetMap servers are busy. Click Fetch again in a minute "
+            "(nothing partial was cached)."
+        )
 
     if water_ll.empty:
         notes.append("No waterways/water bodies found in this area.")
@@ -287,7 +356,7 @@ def nearby_attractions(lat: float, lon: float, outer_radius_m: float) -> list[di
     first. Never raises — returns [] on any failure.
     """
     try:
-        gdf = _fetch_features(lat, lon, outer_radius_m, ATTRACTION_TAGS)
+        gdf, _err = _fetch_features(lat, lon, outer_radius_m, ATTRACTION_TAGS)
     except Exception:  # noqa: BLE001
         return []
     if gdf is None or gdf.empty:
