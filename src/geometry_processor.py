@@ -188,6 +188,8 @@ class TileGeom:
     parks: object | None = None
     # Per-tile elevation surface (mm space); None = flat base.
     terrain: object | None = None
+    # Raised parts that had nothing holding them up and were extended to the base.
+    grounded_count: int = 0
 
     @property
     def building_count_bins(self) -> int:
@@ -828,9 +830,93 @@ def prepare_tiles(
                 tile.detail_buildings = generic
                 tile.landmarks = records
 
+            tile.grounded_count = _ground_floating_parts(tile)
             results.append(tile)
 
     return results
+
+
+# Raised parts touching within this distance / height gap count as connected.
+SUPPORT_TOL_MM = 0.15
+
+
+def _ground_floating_parts(tile: TileGeom, tol: float = SUPPORT_TOL_MM) -> int:
+    """Extend any raised building part that floats in mid-air down to the base.
+
+    OSM ``building:part`` pieces can start high up (``min_height``): sky-bridges,
+    overhangs, upper tower sections. When whatever holds them up is missing —
+    unmapped, cropped at the tile edge, or removed by the min-feature filter —
+    they print as floating islands. Here every solid is a node; two solids are
+    connected when their footprints touch (within ``tol``) and their height
+    ranges overlap. Anything not connected to a solid standing on the base is
+    floating: for each floating cluster, its lowest piece(s) are extended down
+    to the base (the rest of the cluster then rests on them). Real sky-bridges
+    between towers stay bridges. Returns how many pieces were extended.
+    """
+    from shapely import STRtree
+
+    # node: [z_bottom, z_top, geom, where]; where = ("d", i) | ("w", lm_i, k) | None
+    nodes: list[list] = []
+    for height_mm, geom in tile.building_bins:
+        for poly in getattr(geom, "geoms", [geom]):
+            if poly is not None and not poly.is_empty:
+                nodes.append([0.0, height_mm, poly, None])
+    for i, (zb, zt, g) in enumerate(tile.detail_buildings):
+        if g is not None and not g.is_empty:
+            nodes.append([zb, zt, g, ("d", i)])
+    for li, lm in enumerate(tile.landmarks):
+        for k, (zb, zt, g) in enumerate(lm.wall_pieces):
+            if g is not None and not g.is_empty:
+                nodes.append([zb, zt, g, ("w", li, k)])
+    if not nodes or all(n[0] <= tol for n in nodes):
+        return 0
+
+    tree = STRtree([n[2] for n in nodes])
+    neighbours: list[list[int]] = [[] for _ in nodes]
+    for a, n in enumerate(nodes):
+        for b in tree.query(n[2], predicate="dwithin", distance=tol):
+            b = int(b)
+            if b != a and nodes[b][0] <= n[1] + tol and n[0] <= nodes[b][1] + tol:
+                neighbours[a].append(b)
+
+    supported = [n[0] <= tol for n in nodes]
+    stack = [i for i, ok in enumerate(supported) if ok]
+    while stack:
+        u = stack.pop()
+        for v in neighbours[u]:
+            if not supported[v]:
+                supported[v] = True
+                stack.append(v)
+
+    extended = 0
+    seen = list(supported)
+    for start in range(len(nodes)):
+        if seen[start]:
+            continue
+        # One floating cluster.
+        cluster, stack = [], [start]
+        seen[start] = True
+        while stack:
+            u = stack.pop()
+            cluster.append(u)
+            for v in neighbours[u]:
+                if not seen[v]:
+                    seen[v] = True
+                    stack.append(v)
+        low = min(nodes[i][0] for i in cluster)
+        for i in cluster:
+            if nodes[i][0] <= low + tol:
+                nodes[i][0] = 0.0
+                extended += 1
+
+    for zb, zt, g, where in nodes:
+        if where is None:
+            continue
+        if where[0] == "d":
+            tile.detail_buildings[where[1]] = (zb, zt, g)
+        else:
+            tile.landmarks[where[1]].wall_pieces[where[2]] = (zb, zt, g)
+    return extended
 
 
 def _bin_buildings(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, z_mult, max_height_mm,

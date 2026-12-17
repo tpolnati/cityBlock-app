@@ -585,6 +585,8 @@ def main() -> None:
             terr = f" · terrain ×{terrain_exagg:g}" if (terrain_on and dem is not None) else ""
             roads_note = "engraved roads" if engrave_roads else "raised roads"
             supp = " · supports" if add_supports else ""
+            grounded = sum(getattr(tg, "grounded_count", 0) for tg in tiles)
+            supp += f" · {grounded} floating part(s) anchored to the base" if grounded else ""
             st.session_state["gen_caption"] = (
                 f"{preset_name} · Z×{z_mult:g} · {detail_level} detail{emph}{terr} · "
                 f"{roads_note}{supp} · {'welded' if weld else 'concatenated'}"
