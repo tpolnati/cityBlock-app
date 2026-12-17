@@ -20,7 +20,7 @@ import re
 import matplotlib.pyplot as plt
 import streamlit as st
 
-from src import geometry_processor, mesh_generator, osm_fetcher, terrain
+from src import frame_generator, geometry_processor, mesh_generator, osm_fetcher, terrain
 
 # ---------------------------------------------------------------------------
 # Preset system
@@ -80,6 +80,8 @@ def _init_state() -> None:
         "gen_caption": "",         # human-readable description of last generation
         "model_sources": [],       # notes on landmarks rendered from downloaded models
         "attraction_hint": [],     # famous attractions just outside the crop radius
+        "frame_kit": None,         # list[dict] of modular frame parts, or None
+        "frame_preview": None,     # PNG bytes of the assembled frame kit
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -152,6 +154,14 @@ def _render_tile_preview(tile: geometry_processor.TileGeom) -> None:
     fig.tight_layout()
     st.pyplot(fig)
     plt.close(fig)
+
+
+def _city_label(query: str) -> str:
+    """Default frame name: the first part of the search, e.g. 'San Francisco, CA'."""
+    first = (query or "").split(",")[0].strip()
+    if not first:
+        return ""
+    return first if any(c.isupper() for c in first) else first.title()
 
 
 def _slugify(text: str) -> str:
@@ -446,6 +456,44 @@ def main() -> None:
                  "CC-licensed, downloadable models are used.",
             disabled=not fetch_models,
         ).strip() or None
+        st.markdown("**Modular desk frame kit**")
+        frame_supported = preset["tiles"] == (1, 1) and preset.get("tier") == 1
+        make_frame = st.checkbox(
+            "Generate frame base + light arm (separate STLs)", value=frame_supported,
+            disabled=not frame_supported,
+            help="A tray that holds the city tile, with the city name on a chamfered "
+                 "front edge, plus a plug-in light arm that holds an LED puck light. "
+                 "The arm slots into a socket in the base, so the kit ships flat.",
+        )
+        if not frame_supported:
+            st.caption("The frame kit is designed for The Desk Block preset.")
+        default_label = _city_label(st.session_state["last_query"])
+        frame_label = st.text_input(
+            "Name on the frame", value=default_label,
+            key=f"frame_label::{st.session_state['last_query']}",
+            disabled=not make_frame,
+            help="Printed on the chamfered front edge of the frame base. Leave "
+                 "blank for no name.",
+        )
+        fl = st.columns(2)
+        label_font = fl[0].selectbox(
+            "Lettering", list(frame_generator.LABEL_FONTS.keys()), disabled=not make_frame,
+        )
+        label_style = fl[1].selectbox(
+            "Name style", ["Raised", "Engraved"], disabled=not make_frame,
+        )
+        light_d = st.slider(
+            "LED puck light diameter (mm)", min_value=40, max_value=110, value=70, step=1,
+            disabled=not make_frame,
+            help="Measure your puck light. The cup on the arm is sized to this "
+                 "(+0.6 mm clearance) so the light presses in snugly.",
+        )
+        light_height = st.slider(
+            "Light height above frame (mm)", min_value=80, max_value=200, value=130,
+            step=5, disabled=not make_frame,
+            help="Height of the top of the arm above the frame. Keep it well above "
+                 "your tallest building.",
+        )
         generate = st.button("🧱 Generate STL(s)", type="primary", use_container_width=True)
 
     if generate:
@@ -503,6 +551,35 @@ def main() -> None:
                 })
             st.session_state["generated"] = generated
             st.session_state["model_sources"] = all_sources
+
+            st.session_state["frame_kit"] = None
+            st.session_state["frame_preview"] = None
+            if make_frame:
+                try:
+                    with st.spinner("Building the modular frame kit…"):
+                        tw, tl = preset["tile_size_mm"]
+                        spec = frame_generator.FrameSpec(
+                            map_w=tw, map_l=tl, map_base_mm=preset["base_mm"],
+                            label=frame_label.strip(), label_font=label_font,
+                            label_raised=(label_style == "Raised"),
+                            light_d=float(light_d), light_height=float(light_height),
+                        )
+                        parts = frame_generator.build_frame_kit(spec)
+                        st.session_state["frame_kit"] = [{
+                            "name": fp.name,
+                            "filename": f"luminamap_{stem}_{fp.filename_suffix}.stl",
+                            "bytes": fp.to_stl_bytes(),
+                            "triangles": fp.triangles,
+                            "watertight": fp.watertight,
+                            "dims": tuple(round(d, 1) for d in fp.dims_mm),
+                            "grams": fp.grams,
+                            "note": fp.note,
+                        } for fp in parts]
+                        st.session_state["frame_preview"] = frame_generator.assembly_preview_png(
+                            spec, parts, tile=meshes[0].mesh if meshes else None,
+                        )
+                except Exception as exc:  # noqa: BLE001 - frame is optional; keep the tile
+                    st.warning(f"Frame kit generation failed: {exc}")
             emph = f" · landmarks ×{landmark_emphasis:g}" if landmark_emphasis != 1.0 else ""
             emph += f" · overall ×{overall_exaggeration:g}" if overall_exaggeration != 1.0 else ""
             terr = f" · terrain ×{terrain_exagg:g}" if (terrain_on and dem is not None) else ""
@@ -534,7 +611,8 @@ def main() -> None:
                 st.markdown(f"- 🏛️ {src}")
 
         st.subheader("Export")
-        cols = st.columns(min(len(generated), 4))
+        frame_kit = st.session_state["frame_kit"] or []
+        cols = st.columns(min(len(generated) + len(frame_kit), 4))
         for idx, item in enumerate(generated):
             col = cols[idx % len(cols)]
             with col:
@@ -558,6 +636,41 @@ def main() -> None:
                     mime="model/stl",
                     use_container_width=True,
                     key=f"dl_{idx}",
+                )
+        for jdx, part in enumerate(frame_kit):
+            col = cols[(len(generated) + jdx) % len(cols)]
+            with col:
+                wt = "✅ watertight" if part["watertight"] else "⚠️ not watertight"
+                w, h, t = part["dims"]
+                st.markdown(
+                    f"**🖼️ {part['name']}**  \n"
+                    f"{w} × {h} × {t} mm  \n"
+                    f"~{part['grams'] * 0.55:.0f} g PLA at 20% infill  \n{wt}  \n"
+                    f"<small>{part['note']}</small>",
+                    unsafe_allow_html=True,
+                )
+                st.download_button(
+                    f"⬇️ Download {part['name'].lower()}",
+                    data=part["bytes"],
+                    file_name=part["filename"],
+                    mime="model/stl",
+                    use_container_width=True,
+                    key=f"dl_frame_{jdx}",
+                )
+        if st.session_state["frame_preview"]:
+            with st.expander("🖼️ Frame kit — assembled preview & assembly notes", expanded=False):
+                st.image(st.session_state["frame_preview"],
+                         caption="Assembled: tile drops into the base, arm plugs into the "
+                                 "back socket, puck light presses into the cup.")
+                st.markdown(
+                    "- **Frame base:** print upright, no supports.\n"
+                    "- **Light arm:** the STL is upside-down on purpose: it stands on the "
+                    "flat top of the light cup, so it prints without supports.\n"
+                    "- Ship the arm unplugged in the box; the customer pushes the tenon "
+                    "into the socket in the back of the frame (0.2 mm fit clearance; a "
+                    "drop of glue makes it permanent).\n"
+                    "- The tile drops into the pocket; the hole underneath lets you push "
+                    "it back out."
                 )
 
 

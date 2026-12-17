@@ -205,6 +205,23 @@ Under each bridge no downward-facing span is left unsupported by more than
 `SUPPORT_MAX_SPAN_MM` (8 mm); the posts are `SUPPORT_POST_MM` (0.9 mm) squares
 that weld deck-to-ground and snip off if you'd rather print with slicer supports.
 
+### Modular desk frame kit (Desk Block)
+
+With **The Desk Block** preset, Generate also produces two extra STLs, downloadable
+right next to the city tile:
+
+| Part | What it is | How to print |
+|---|---|---|
+| **Frame base** | A tray the tile drops into (0.4 mm fit per side, 1 mm lip). The front edge is a deep **chamfered name-plate** with the city name **raised or engraved** on it. The back wall hides a socket for the arm, and a hole under the tile lets you push it out. | Upright, as exported. No supports. |
+| **Light arm** | A post with a cup on top that holds a round **LED puck light** over the map. A chamfered **tenon** on the bottom plugs into the base socket (0.2 mm clearance). | Exported **upside-down**, standing on the flat top of the cup. Print as-is, no supports. |
+
+Because the arm unplugs, the kit packs flat in a small box: cheaper postage and
+nothing to snap in transit. Controls: **Name on the frame** (defaults to the
+city you searched), **Lettering**, **Raised / Engraved**, **LED puck light
+diameter** (measure your light, the cup adds 0.6 mm clearance) and **Light
+height**. An assembled preview is shown in the export section. The geometry
+lives in `src/frame_generator.py` (`FrameSpec` holds every dimension).
+
 ### Terrain / elevation
 
 By default the ground is flat (which backlights most evenly). Turn on **"Add
@@ -238,6 +255,7 @@ src/
   roofs.py                   procedural roof solids (dome, spire, pyramidal, gabled, hipped…)
   mesh_generator.py          trimesh: base/terrain solid, extrusion, carving, draping,
                              model injection, weld, centering, STL export
+  frame_generator.py         modular desk frame kit: name-plate base + plug-in light arm
 requirements.txt
 ```
 
