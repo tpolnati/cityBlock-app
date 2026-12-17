@@ -13,6 +13,7 @@ cache/
 # Generated 3D output (Step 2+)
 output/
 *.stl
+!src/assets/**/*.stl
 
 # Streamlit
 .streamlit/secrets.toml
