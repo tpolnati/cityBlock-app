@@ -36,8 +36,12 @@ import streamlit as st
 # Streamlit's in-memory cache. Keep the console quiet inside Streamlit.
 ox.settings.use_cache = True
 ox.settings.log_console = False
-# Be a little patient: dense urban queries can take a while on Overpass.
-ox.settings.requests_timeout = 180
+# Per-server time budget (also sent to Overpass as the query's [timeout:]).
+# Dense downtowns finish well inside this; a server that can't is skipped.
+ox.settings.requests_timeout = 150
+# We never wait on the /status "slot" endpoint: on shared cloud IPs that wait
+# can be minutes. A rate-limited server is simply skipped for the next mirror.
+ox.settings.overpass_rate_limit = False
 
 # Public Overpass servers, tried in order. The main server is often busy or
 # rate-limits shared cloud IPs (e.g. Streamlit Community Cloud); when that
@@ -57,6 +61,57 @@ _OVERPASS_LOCK = threading.Lock()
 
 class OverpassUnavailableError(RuntimeError):
     """Every Overpass server failed (busy, rate-limited or unreachable)."""
+
+
+class _ServerFailed(Exception):
+    """One Overpass server failed this attempt (busy, rate-limited, timed out)."""
+
+
+def _overpass_post(url_base: str, data: dict) -> dict:
+    """POST one Overpass query to one server. Bounded: no retries, no waits.
+
+    Raises ``_ServerFailed`` on HTTP 429/5xx, network errors, non-JSON replies,
+    and "remark" runtime errors (Overpass reports query timeouts and rate
+    limits as 200 OK + remark, often with no elements).
+    """
+    import requests
+    from osmnx import _http
+
+    url = url_base.rstrip("/") + "/interpreter"
+    prepared = str(requests.Request("GET", url, params=data).prepare().url)
+    cached = _http._retrieve_from_cache(prepared)
+    if isinstance(cached, dict):
+        return cached
+    host = url.split("/")[2]
+    try:
+        resp = requests.post(url, data=data, timeout=ox.settings.requests_timeout,
+                             headers=_http._get_http_headers(), **ox.settings.requests_kwargs)
+    except requests.RequestException as exc:
+        raise _ServerFailed(f"{host}: {type(exc).__name__}") from exc
+    if not resp.ok:
+        raise _ServerFailed(f"{host}: HTTP {resp.status_code}")
+    try:
+        j = resp.json()
+    except ValueError as exc:
+        raise _ServerFailed(f"{host}: non-JSON reply") from exc
+    remark = str(j.get("remark") or "")
+    if "error" in remark.lower() or (remark and not j.get("elements")):
+        raise _ServerFailed(f"{host}: {remark[:90]}")
+    _http._save_to_cache(prepared, j, resp.ok)
+    return j
+
+
+def _osmnx_overpass_request(data):
+    """Drop-in for osmnx's request: same server choice, but fail fast.
+
+    osmnx's own version sleeps 55 s and retries *forever* on 429/502/504, which
+    on a shared, rate-limited cloud IP looks like an endless spinner.
+    """
+    return _overpass_post(ox.settings.overpass_url, data)
+
+
+from osmnx import _overpass as _ox_overpass  # noqa: E402
+_ox_overpass._overpass_request = _osmnx_overpass_request
 
 
 # OSM tag filters for each feature layer. Kept deliberately *broad* — per the
@@ -216,45 +271,69 @@ def _clean(gdf) -> gpd.GeoDataFrame:
     return gdf
 
 
+def _merge_tags(*tag_dicts: dict) -> dict:
+    """Union several osmnx tag filters into one (key -> True | [values])."""
+    out: dict = {}
+    for tags in tag_dicts:
+        for key, val in tags.items():
+            if val is True or out.get(key) is True:
+                out[key] = True
+            else:
+                vals = [val] if isinstance(val, str) else list(val)
+                out[key] = sorted(set(out.get(key, [])) | set(vals))
+    return out
+
+
+def _layer(gdf: gpd.GeoDataFrame, tags: dict) -> gpd.GeoDataFrame:
+    """Rows of a combined download that match one layer's tag filter."""
+    if gdf.empty:
+        return _clean(None)
+    mask = None
+    for key, val in tags.items():
+        if key not in gdf.columns:
+            continue
+        col = gdf[key]
+        m = col.notna() if val is True else col.isin([val] if isinstance(val, str) else list(val))
+        mask = m if mask is None else (mask | m)
+    if mask is None or not mask.any():
+        return _clean(None)
+    return gdf[mask.fillna(False)].copy()
+
+
 def _fetch_features(lat: float, lon: float, radius_m: float, tags: dict, *,
                     expect_data: bool = False) -> tuple[gpd.GeoDataFrame, str | None]:
-    """Fetch one feature layer (EPSG:4326), falling back across Overpass mirrors.
+    """Fetch features (EPSG:4326) with ONE query, falling back across mirrors.
 
     Returns ``(gdf, error)``. ``error`` is None on success (including a
     genuinely empty area) and a short message when every server failed.
-
-    ``expect_data``: an empty answer is treated as suspicious (a busy server can
-    reply with a timeout remark and no elements) and the next mirror is tried
-    before concluding the area really is empty. Used for buildings.
+    ``expect_data``: an empty answer moves on to the next mirror before
+    concluding the area really is empty.
     """
     errors: list[str] = []
     empty_answers = 0
     with _OVERPASS_LOCK:
         for url in OVERPASS_ENDPOINTS:
             ox.settings.overpass_url = url
-            # Only the main server exposes /status for osmnx's rate-limit pause.
-            ox.settings.overpass_rate_limit = url == OVERPASS_ENDPOINTS[0]
-            host = url.split("/")[2]
             try:
                 gdf = ox.features_from_point((lat, lon), tags=tags, dist=radius_m)
             except InsufficientResponseError:
                 empty_answers += 1
                 if expect_data:
-                    errors.append(f"{host}: empty/timed-out response")
                     continue
                 return _clean(None), None
-            except Exception as exc:  # noqa: BLE001 - network, HTTP 429/5xx, bad JSON
-                errors.append(f"{host}: {type(exc).__name__}")
+            except _ServerFailed as exc:
+                errors.append(str(exc))
+                continue
+            except Exception as exc:  # noqa: BLE001 - parse errors etc.
+                errors.append(f"{url.split('/')[2]}: {type(exc).__name__}")
                 continue
             finally:
                 ox.settings.overpass_url = OVERPASS_ENDPOINTS[0]
-                ox.settings.overpass_rate_limit = True
             gdf = _clean(gdf)
             if gdf.empty and expect_data:
                 empty_answers += 1
                 continue
             return gdf, None
-    # Every server said "nothing here": believe it (e.g. open countryside).
     if empty_answers == len(OVERPASS_ENDPOINTS):
         return _clean(None), None
     return _clean(None), "; ".join(errors) or "no response"
@@ -284,27 +363,23 @@ def fetch_map_data(lat: float, lon: float, radius_m: float) -> MapData:
     utm_crs = utm_crs_from_latlon(lat, lon)
     notes: list[str] = []
 
-    buildings_ll, b_err = _fetch_features(lat, lon, radius_m, BUILDING_TAGS, expect_data=True)
-    if b_err:
+    # ONE combined Overpass request for every layer (was five): one queue slot,
+    # one round-trip, one parse. Layers are split locally by their tags.
+    all_tags = _merge_tags(BUILDING_TAGS, WATER_TAGS, ROAD_TAGS, PARK_TAGS, ATTRACTION_TAGS)
+    everything, err = _fetch_features(lat, lon, radius_m, all_tags, expect_data=True)
+    if err:
         # Raising (rather than returning empty data) keeps the failure OUT of
         # st.cache_data, so simply clicking Fetch again retries the servers.
         raise OverpassUnavailableError(
-            "Couldn't download building data: the OpenStreetMap (Overpass) servers "
-            "are busy or rate-limiting right now. This is temporary — wait a minute "
-            f"and click Fetch again, or try a smaller radius. (Details: {b_err})"
+            "Couldn't download map data: the OpenStreetMap (Overpass) servers are "
+            "busy or rate-limiting right now. This is temporary — wait a minute and "
+            f"click Fetch again, or try a smaller radius. (Details: {err})"
         )
-    water_ll, w_err = _fetch_features(lat, lon, radius_m, WATER_TAGS)
-    roads_ll, r_err = _fetch_features(lat, lon, radius_m, ROAD_TAGS)
-    parks_ll, p_err = _fetch_features(lat, lon, radius_m, PARK_TAGS)
-    attractions_ll, a_err = _fetch_features(lat, lon, radius_m, ATTRACTION_TAGS)
-    failed = [name for name, err in (("water", w_err), ("roads", r_err), ("parks", p_err),
-                                      ("attractions", a_err)) if err]
-    if failed:
-        raise OverpassUnavailableError(
-            f"Buildings downloaded, but the {', '.join(failed)} layer(s) failed because "
-            "the OpenStreetMap servers are busy. Click Fetch again in a minute "
-            "(nothing partial was cached)."
-        )
+    buildings_ll = _layer(everything, BUILDING_TAGS)
+    water_ll = _layer(everything, WATER_TAGS)
+    roads_ll = _layer(everything, ROAD_TAGS)
+    parks_ll = _layer(everything, PARK_TAGS)
+    attractions_ll = _layer(everything, ATTRACTION_TAGS)
 
     if water_ll.empty:
         notes.append("No waterways/water bodies found in this area.")
@@ -347,6 +422,16 @@ def _compass(lat1, lon1, lat2, lon2) -> str:
     return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((brng + 22.5) % 360 // 45)]
 
 
+def _overpass_raw(query: str) -> dict | None:
+    """Run a raw Overpass QL query across the mirrors (bounded); None on failure."""
+    for url in OVERPASS_ENDPOINTS:
+        try:
+            return _overpass_post(url, {"data": query})
+        except _ServerFailed:
+            continue
+    return None
+
+
 @st.cache_data(show_spinner=False)
 def nearby_attractions(lat: float, lon: float, outer_radius_m: float) -> list[dict]:
     """Notable (named + Wikidata-linked) attractions within ``outer_radius_m``.
@@ -354,30 +439,37 @@ def nearby_attractions(lat: float, lon: float, outer_radius_m: float) -> list[di
     Used to hint when a famous landmark sits just outside the chosen crop radius.
     Returns [{name, qid, dist_m, compass}], de-duplicated by Wikidata id, nearest
     first. Never raises — returns [] on any failure.
+
+    Lightweight on purpose: asks Overpass only for elements that HAVE a
+    Wikidata id and returns just their tags + centre point (no geometry), so
+    even a several-km ring around Manhattan is a small, fast reply.
     """
+    r = int(outer_radius_m)
+    clauses = "".join(
+        f'nwr(around:{r},{lat:.6f},{lon:.6f})["wikidata"]["name"]["{key}"~"^({"|".join(vals)})$"];'
+        for key, vals in ATTRACTION_TAGS.items()
+    )
+    query = f"[out:json][timeout:60];({clauses});out tags center;"
     try:
-        gdf, _err = _fetch_features(lat, lon, outer_radius_m, ATTRACTION_TAGS)
+        data = _overpass_raw(query)
     except Exception:  # noqa: BLE001
         return []
-    if gdf is None or gdf.empty:
+    if not data:
         return []
 
     seen: set[str] = set()
     out: list[dict] = []
-    for _, row in gdf.iterrows():
-        name = row["name"] if "name" in row.index else None
-        qid = row["wikidata"] if "wikidata" in row.index else None
-        if not name or not qid or not isinstance(name, str) or not isinstance(qid, str):
+    for el in data.get("elements", []):
+        tags = el.get("tags") or {}
+        name, qid = tags.get("name"), tags.get("wikidata")
+        if not name or not qid or qid in seen:
             continue
-        if qid in seen:
-            continue
-        try:
-            c = row.geometry.centroid
-            dist = _haversine_m(lat, lon, c.y, c.x)
-        except Exception:  # noqa: BLE001
+        c = el.get("center") or el
+        if "lat" not in c or "lon" not in c:
             continue
         seen.add(qid)
         out.append({"name": name.strip(), "qid": qid.strip(),
-                    "dist_m": dist, "compass": _compass(lat, lon, c.y, c.x)})
+                    "dist_m": _haversine_m(lat, lon, c["lat"], c["lon"]),
+                    "compass": _compass(lat, lon, c["lat"], c["lon"])})
     out.sort(key=lambda a: a["dist_m"])
     return out

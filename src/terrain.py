@@ -31,8 +31,15 @@ from pyproj import Transformer
 USER_AGENT = "LuminaMaps/1.0 (3D map manufacturing tool)"
 OPENTOPODATA_URL = "https://api.opentopodata.org/v1/srtm30m"
 OPEN_ELEVATION_URL = "https://api.open-elevation.com/api/v1/lookup"
-_BATCH = 100                 # locations per request (OpenTopoData public limit)
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/elevation"
+_BATCH = 100                 # locations per request (OpenTopoData / Open-Meteo limit)
 _REQUEST_TIMEOUT = 30
+# OpenTopoData's public API allows 1 request/second; bursting past that gets
+# HTTP 429 and used to sink the whole terrain fetch into a slow fallback.
+_OTD_MIN_INTERVAL_S = 1.05
+# DEM sample spacing: SRTM is ~30 m, so sampling much finer only adds requests.
+_SAMPLE_SPACING_M = 30.0
+_GRID_MIN, _GRID_MAX = 16, 48
 
 
 # ---------------------------------------------------------------------------
@@ -96,9 +103,16 @@ def _query_opentopodata(latlons: list[tuple[float, float]]) -> list[float] | Non
     out: list[float] = []
     sess = requests.Session()
     sess.headers.update({"User-Agent": USER_AGENT})
+    import time
+
+    last = 0.0
     for start in range(0, len(latlons), _BATCH):
         chunk = latlons[start:start + _BATCH]
         locs = "|".join(f"{lat:.6f},{lon:.6f}" for lat, lon in chunk)
+        wait = _OTD_MIN_INTERVAL_S - (time.monotonic() - last)
+        if wait > 0:
+            time.sleep(wait)
+        last = time.monotonic()
         resp = sess.get(OPENTOPODATA_URL, params={"locations": locs},
                         timeout=_REQUEST_TIMEOUT)
         resp.raise_for_status()
@@ -125,9 +139,41 @@ def _query_open_elevation(latlons: list[tuple[float, float]]) -> list[float] | N
     return out
 
 
-def _query_elevations(latlons: list[tuple[float, float]]) -> list[float] | None:
-    """Try each elevation backend in turn; return None if all fail."""
-    for backend in (_query_opentopodata, _query_open_elevation):
+def _query_open_meteo(latlons: list[tuple[float, float]]) -> list[float] | None:
+    """Open-Meteo elevation (Copernicus DEM, 90 m): generous limits, so the
+    batches are fetched in parallel — the fastest backend for large areas."""
+    import requests
+    from concurrent.futures import ThreadPoolExecutor
+
+    chunks = [latlons[i:i + _BATCH] for i in range(0, len(latlons), _BATCH)]
+
+    def one(chunk):
+        resp = requests.get(OPEN_METEO_URL, params={
+            "latitude": ",".join(f"{lat:.6f}" for lat, _ in chunk),
+            "longitude": ",".join(f"{lon:.6f}" for _, lon in chunk),
+        }, headers={"User-Agent": USER_AGENT}, timeout=_REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        vals = resp.json().get("elevation") or []
+        if len(vals) != len(chunk):
+            raise ValueError("short elevation reply")
+        return [0.0 if v is None else float(v) for v in vals]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        parts = list(pool.map(one, chunks))
+    return [v for part in parts for v in part]
+
+
+def _query_elevations(latlons: list[tuple[float, float]], *,
+                      prefer_fast: bool = False) -> list[float] | None:
+    """Try each elevation backend in turn; return None if all fail.
+
+    Small maps prefer SRTM 30 m detail (OpenTopoData, paced at 1 req/s); large
+    maps (where 90 m is plenty) go straight to the parallel Open-Meteo API.
+    """
+    order = (_query_opentopodata, _query_open_meteo, _query_open_elevation)
+    if prefer_fast:
+        order = (_query_open_meteo, _query_opentopodata, _query_open_elevation)
+    for backend in order:
         try:
             values = backend(latlons)
             if values and len(values) == len(latlons):
@@ -142,7 +188,7 @@ def _query_elevations(latlons: list[tuple[float, float]]) -> list[float] | None:
 # ---------------------------------------------------------------------------
 @st.cache_data(show_spinner=False)
 def fetch_terrain(center_latlon: tuple[float, float], radius_m: float,
-                  utm_crs: str, grid_n: int = 56) -> TerrainGrid | None:
+                  utm_crs: str, grid_n: int | None = None) -> TerrainGrid | None:
     """Fetch a DEM over the mapped square and return a ``TerrainGrid`` (or None).
 
     Cached on the geographic inputs, so terrain display options never re-fetch.
@@ -151,6 +197,10 @@ def fetch_terrain(center_latlon: tuple[float, float], radius_m: float,
     to_utm = Transformer.from_crs("EPSG:4326", utm_crs, always_xy=True)
     to_ll = Transformer.from_crs(utm_crs, "EPSG:4326", always_xy=True)
     cx, cy = to_utm.transform(lon, lat)
+    if grid_n is None:
+        # Match the DEM's native ~30 m spacing (16..48 samples per side):
+        # 500 m radius -> 34x34 = 12 requests instead of a fixed 56x56 = 32.
+        grid_n = int(np.clip(round(2 * radius_m / _SAMPLE_SPACING_M) + 1, _GRID_MIN, _GRID_MAX))
 
     xs = np.linspace(cx - radius_m, cx + radius_m, grid_n)
     ys = np.linspace(cy - radius_m, cy + radius_m, grid_n)
@@ -161,7 +211,7 @@ def fetch_terrain(center_latlon: tuple[float, float], radius_m: float,
             plon, plat = to_ll.transform(x, y)
             latlons.append((plat, plon))
 
-    elevs = _query_elevations(latlons)
+    elevs = _query_elevations(latlons, prefer_fast=radius_m >= 1500)
     if elevs is None:
         return None
 

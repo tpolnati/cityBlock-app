@@ -660,9 +660,44 @@ def build_all(tiles: list[TileGeom], *, carve_water: bool = True, engrave_roads:
               add_supports: bool = True, min_feature_mm: float = 0.1, weld: bool = False,
               fetch_models: bool = False, sketchfab_token: str | None = None) -> list[TileMesh]:
     """Build every tile in a preset (1 tile normally, 4 for the Tier-3 mega map)."""
+    if fetch_models:
+        _prefetch_models(tiles, sketchfab_token)
     return [
         build_tile(t, carve_water=carve_water, engrave_roads=engrave_roads,
                    add_supports=add_supports, min_feature_mm=min_feature_mm, weld=weld,
                    fetch_models=fetch_models, sketchfab_token=sketchfab_token)
         for t in tiles
     ]
+
+
+def _prefetch_models(tiles: list[TileGeom], sketchfab_token: str | None,
+                     workers: int = 6) -> None:
+    """Download every landmark's detailed model in parallel (was one by one).
+
+    ``fetch_landmark_mesh`` is cached, so the serial build that follows just
+    reads the results. Each worker thread is attached to the current Streamlit
+    script context so caching works from inside the pool.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    keys = {(lm.qid, lm.name) for t in tiles for lm in t.landmarks
+            if lm.qid or (lm.name and sketchfab_token)}
+    if len(keys) < 2:
+        return
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+        ctx = get_script_run_ctx()
+    except Exception:  # noqa: BLE001 - outside Streamlit
+        add_script_run_ctx, ctx = None, None
+
+    def one(key):
+        if ctx is not None:
+            import threading
+            add_script_run_ctx(threading.current_thread(), ctx)
+        try:
+            landmark_models.fetch_landmark_mesh(key[0], key[1], sketchfab_token)
+        except Exception:  # noqa: BLE001 - the build falls back per landmark
+            pass
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(keys))) as pool:
+        list(pool.map(one, sorted(keys, key=str)))
