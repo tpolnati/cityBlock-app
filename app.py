@@ -457,42 +457,31 @@ def main() -> None:
             disabled=not fetch_models,
         ).strip() or None
         st.markdown("**Modular desk frame kit**")
-        frame_supported = preset["tiles"] == (1, 1) and preset.get("tier") == 1
+        tw, th = preset["tile_size_mm"]
+        frame_supported = preset["tiles"] == (1, 1) and frame_generator.fits_tile(tw, th)
         make_frame = st.checkbox(
             "Generate frame base + light arm (separate STLs)", value=frame_supported,
             disabled=not frame_supported,
-            help="A tray that holds the city tile, with the city name on a chamfered "
-                 "front edge, plus a plug-in light arm that holds an LED puck light. "
-                 "The arm slots into a socket in the base, so the kit ships flat.",
+            help="Your V2 frame design: a tray that holds the city tile with the city "
+                 "name on the chamfered front edge, plus the plug-in light arm. The "
+                 "arm's post slides into the slot at the back, so the kit ships flat.",
         )
         if not frame_supported:
-            st.caption("The frame kit is designed for The Desk Block preset.")
+            st.caption("The frame kit is designed for The Desk Block preset (125 × 175 mm tile).")
         default_label = _city_label(st.session_state["last_query"])
         frame_label = st.text_input(
             "Name on the frame", value=default_label,
             key=f"frame_label::{st.session_state['last_query']}",
             disabled=not make_frame,
-            help="Printed on the chamfered front edge of the frame base. Leave "
-                 "blank for no name.",
+            help="Engraved on the chamfered front edge, at the same size and position "
+                 "as the original design. Long names shrink to fit. Leave blank for none.",
         )
         fl = st.columns(2)
         label_font = fl[0].selectbox(
             "Lettering", list(frame_generator.LABEL_FONTS.keys()), disabled=not make_frame,
         )
         label_style = fl[1].selectbox(
-            "Name style", ["Raised", "Engraved"], disabled=not make_frame,
-        )
-        light_d = st.slider(
-            "LED puck light diameter (mm)", min_value=40, max_value=110, value=70, step=1,
-            disabled=not make_frame,
-            help="Measure your puck light. The cup on the arm is sized to this "
-                 "(+0.6 mm clearance) so the light presses in snugly.",
-        )
-        light_height = st.slider(
-            "Light height above frame (mm)", min_value=80, max_value=200, value=130,
-            step=5, disabled=not make_frame,
-            help="Height of the top of the arm above the frame. Keep it well above "
-                 "your tallest building.",
+            "Name style", ["Engraved", "Raised"], disabled=not make_frame,
         )
         generate = st.button("🧱 Generate STL(s)", type="primary", use_container_width=True)
 
@@ -557,12 +546,9 @@ def main() -> None:
             if make_frame:
                 try:
                     with st.spinner("Building the modular frame kit…"):
-                        tw, tl = preset["tile_size_mm"]
                         spec = frame_generator.FrameSpec(
-                            map_w=tw, map_l=tl, map_base_mm=preset["base_mm"],
                             label=frame_label.strip(), label_font=label_font,
                             label_raised=(label_style == "Raised"),
-                            light_d=float(light_d), light_height=float(light_height),
                         )
                         parts = frame_generator.build_frame_kit(spec)
                         st.session_state["frame_kit"] = [{
@@ -662,17 +648,16 @@ def main() -> None:
         if st.session_state["frame_preview"]:
             with st.expander("🖼️ Frame kit — assembled preview & assembly notes", expanded=False):
                 st.image(st.session_state["frame_preview"],
-                         caption="Assembled: tile drops into the base, arm plugs into the "
-                                 "back socket, puck light presses into the cup.")
+                         caption="Assembled: tile in the pocket, arm in the back slot, "
+                                 "puck light under the disc.")
                 st.markdown(
-                    "- **Frame base:** print upright, no supports.\n"
+                    "- **Frame base:** print upright, no supports. The tile drops into "
+                    "the 125 × 175 mm pocket and sits flush with the top.\n"
                     "- **Light arm:** the STL is upside-down on purpose: it stands on the "
-                    "flat top of the light cup, so it prints without supports.\n"
-                    "- Ship the arm unplugged in the box; the customer pushes the tenon "
-                    "into the socket in the back of the frame (0.2 mm fit clearance; a "
-                    "drop of glue makes it permanent).\n"
-                    "- The tile drops into the pocket; the hole underneath lets you push "
-                    "it back out."
+                    "flat top of the light disc, so it prints without supports.\n"
+                    "- Ship the arm unplugged; the customer slides its post into the slot "
+                    "at the back of the frame, over the three pins.\n"
+                    "- Stick the LED puck light to the underside of the disc."
                 )
 
 

@@ -207,20 +207,19 @@ that weld deck-to-ground and snip off if you'd rather print with slicer supports
 
 ### Modular desk frame kit (Desk Block)
 
-With **The Desk Block** preset, Generate also produces two extra STLs, downloadable
-right next to the city tile:
+With **The Desk Block** preset, Generate also produces the shop's **V2 frame
+design** as two extra STLs, downloadable right next to the city tile:
 
 | Part | What it is | How to print |
 |---|---|---|
-| **Frame base** | A tray the tile drops into (0.4 mm fit per side, 1 mm lip). The front edge is a deep **chamfered name-plate** with the city name **raised or engraved** on it. The back wall hides a socket for the arm, and a hole under the tile lets you push it out. | Upright, as exported. No supports. |
-| **Light arm** | A post with a cup on top that holds a round **LED puck light** over the map. A chamfered **tenon** on the bottom plugs into the base socket (0.2 mm clearance). | Exported **upside-down**, standing on the flat top of the cup. Print as-is, no supports. |
+| **Frame base** | 150.4 × 200.4 × 14.35 mm tray with a 125 × 175 mm pocket; the tile's 8 mm base sits flush with the top. The 63° front chamfer carries the **city name, engraved** (or raised) at the size and position of the original design. A slot with three locating pins at the back takes the arm. | Upright, as exported. No supports. |
+| **Light arm** | L-bracket with a Ø 69.85 mm disc over the map for an LED puck light. Its post slides into the base slot (0.3 mm clearance per side) over the pins. | Exported **upside-down** on the flat top of the disc. Print as-is, no supports. |
 
-Because the arm unplugs, the kit packs flat in a small box: cheaper postage and
-nothing to snap in transit. Controls: **Name on the frame** (defaults to the
-city you searched), **Lettering**, **Raised / Engraved**, **LED puck light
-diameter** (measure your light, the cup adds 0.6 mm clearance) and **Light
-height**. An assembled preview is shown in the export section. The geometry
-lives in `src/frame_generator.py` (`FrameSpec` holds every dimension).
+The design files live in `src/assets/frame/`: `desk_base_blank.stl` is the
+base with its sample name filled in, so each order's name is engraved fresh;
+`desk_light_arm.stl` is the arm, used unchanged. To update the design,
+replace those files (same coordinate frame: tile centred at X = Y = 0, front =
+−Y) and adjust the measured constants at the top of `src/frame_generator.py`.
 
 ### Terrain / elevation
 

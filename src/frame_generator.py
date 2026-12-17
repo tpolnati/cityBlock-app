@@ -1,23 +1,27 @@
-"""Modular desk-frame kit for LuminaMaps (two printable parts).
+"""Modular desk-frame kit for LuminaMaps (Desk Block), built from the shop's
+own V2 frame design.
 
-The Desk Block ships as three prints that slot together without tools:
+The kit is three prints that slot together without tools:
 
-1. **City tile** (from ``mesh_generator``) — drops into the frame's pocket.
-2. **Frame base** — a tray that holds the tile. Its front edge is chamfered
-   into a sloped name-plate carrying the city name (raised or engraved), and
-   its thick back wall hides a socket for the light arm.
-3. **Light arm** — a post with a cantilevered cup on top that holds a round
-   LED puck light over the map. A tenon at the bottom of the post plugs into
-   the base's socket, so the kit packs flat for cheaper, safer shipping.
+1. **City tile** (from ``mesh_generator``): 125 x 175 mm, 8 mm base. It
+   drops into the frame's pocket and sits flush with the frame top.
+2. **Frame base** (``assets/frame/desk_base_blank.stl``): a 150.4 x 200.4 x
+   14.35 mm tray. Its front edge is a 63.4 degree chamfer that carries the
+   city name, engraved (as in the original "Seattle" design) or raised. The
+   back wall has a 50.8 x 8.9 mm slot with three square locating pins for
+   the arm.
+3. **Light arm** (``assets/frame/desk_light_arm.stl``): an L-shaped bracket
+   whose post slides into that slot (0.3 mm clearance per side) over the
+   pins, with a 69.85 mm disc over the map centre for an LED puck light.
 
-Both parts are exported **print-ready**: flat on Z=0 in an orientation that
-needs no supports (the arm is exported upside-down, standing on the flat top
-of its light cup). Everything is built from boolean-safe solids (manifold
-engine), so the STLs are watertight.
+The base asset is the original design with its "Seattle" engraving filled
+back to a clean chamfer, so each order's name is engraved fresh at the same
+depth, letter height and position. The arm is used exactly as designed; it
+is exported flipped onto the flat top of its disc so it prints with no
+supports. All STLs are watertight (manifold boolean engine).
 
-Coordinate convention while building (assembled pose): the map tile is
-centred at X=0, Y=0; -Y is the *front* (viewer side, where the name sits),
-+Y is the back (where the arm stands).
+Coordinates (assembled pose, as the design files are modelled): the tile is
+centred at X=0, Y=0; -Y is the front (name side) and +Y the back (arm side).
 """
 
 from __future__ import annotations
@@ -25,97 +29,50 @@ from __future__ import annotations
 import io
 import math
 from dataclasses import dataclass, field
-from functools import reduce
+from functools import lru_cache, reduce
+from pathlib import Path
 
 import numpy as np
 import trimesh
 from shapely import affinity
-from shapely.geometry import Polygon, box
+from shapely.geometry import Polygon
+
+ASSET_DIR = Path(__file__).parent / "assets" / "frame"
+BASE_ASSET = ASSET_DIR / "desk_base_blank.stl"
+ARM_ASSET = ASSET_DIR / "desk_light_arm.stl"
 
 # PLA density for the gram estimates shown in the UI / business plan.
 PLA_G_PER_CM3 = 1.24
 
+# --- Geometry of the V2 design (measured from the design files) -------------
+DESIGN_MAP_MM = (125.0, 175.0)     # tile pocket, X x Y
+POCKET_FLOOR_Z = 6.35              # pocket floor; 8 mm tile base sits flush with the top
+FRAME_TOP_Z = 14.35
+# Front chamfer in the (Y, Z) plane: bottom edge -> top edge (then a fillet).
+CHAMFER_A = (-100.2, 1.65)
+CHAMFER_B = (-94.67, 12.71)
+# Original "Seattle" lettering: centre along the slope, letter-box height,
+# engraving depth.
+LABEL_CENTER_S = 6.82              # mm from the chamfer's bottom edge, along the slope
+LABEL_HEIGHT = 10.4                # letter-box height along the slope
+LABEL_DEPTH = 1.2                  # engraving depth (or raised height)
+LABEL_MAX_W = 128.0                # keep clear of the rounded corners
+LIGHT_DISC_D = 69.85               # light disc on the arm
+LIGHT_DISC_BOTTOM_Z = 115.0        # underside of the disc (assembled pose)
+
 LABEL_FONTS = {
-    "Bold italic": {"weight": "bold", "style": "oblique"},
     "Bold": {"weight": "bold", "style": "normal"},
+    "Bold italic": {"weight": "bold", "style": "oblique"},
     "Regular": {"weight": "normal", "style": "normal"},
 }
 
 
 @dataclass
 class FrameSpec:
-    """All dimensions in millimetres."""
-
-    map_w: float = 125.0              # tile X size
-    map_l: float = 175.0              # tile Y size
-    map_base_mm: float = 8.0          # tile base-plate thickness
-    label: str = "San Francisco"
-    label_font: str = "Bold italic"
-    label_raised: bool = True         # raised letters (True) or engraved (False)
-    label_depth: float = 1.0          # letter height above / depth into the chamfer
-    # --- base tray ---
-    fit_clearance: float = 0.4        # gap per side between tile and pocket
-    floor: float = 3.0                # pocket floor thickness
-    lip: float = 1.0                  # frame top sits this far above the tile's base top
-    side_wall: float = 10.0
-    back_wall: float = 22.0
-    front_wall: float = 26.0          # deep front band = room for the chamfered name-plate
-    chamfer_flat: float = 3.0         # flat strip kept between pocket and chamfer
-    front_face_h: float = 3.0         # vertical front face left under the chamfer
-    corner_r: float = 3.0
-    push_hole_d: float = 25.0         # through-hole under the tile to push it out (0 = none)
-    # --- light arm ---
-    light_d: float = 70.0             # LED puck light diameter
-    light_height: float = 130.0       # top of the arm above the frame top
-    light_reach: float = 0.0          # extra forward reach of the cup beyond touching the post
-    post_w: float = 36.0
-    post_d: float = 14.0
-    arm_t: float = 6.0                # thickness of the cup's top plate / arm
-    cup_wall: float = 2.4
-    cup_depth: float = 12.0           # how far the cup wall hangs below the arm plate
-    cable_hole_d: float = 6.0         # hole through the cup top for a USB lead (0 = none)
-    # --- tenon / socket joint ---
-    tenon_shoulder: float = 3.0       # post shoulder that rests on the frame top
-    joint_clearance: float = 0.2      # per side, tenon vs socket
-    socket_floor: float = 2.0         # material left under the socket
-
-    @property
-    def pocket_w(self) -> float:
-        return self.map_w + 2 * self.fit_clearance
-
-    @property
-    def pocket_l(self) -> float:
-        return self.map_l + 2 * self.fit_clearance
-
-    @property
-    def frame_h(self) -> float:
-        return self.floor + self.map_base_mm + self.lip
-
-    @property
-    def outer_w(self) -> float:
-        return self.pocket_w + 2 * self.side_wall
-
-    @property
-    def y_front(self) -> float:
-        return -self.pocket_l / 2 - self.front_wall
-
-    @property
-    def y_back(self) -> float:
-        return self.pocket_l / 2 + self.back_wall
-
-    @property
-    def post_y(self) -> float:
-        """Post centre: middle of the back wall."""
-        return self.pocket_l / 2 + self.back_wall / 2
-
-    @property
-    def socket_size(self) -> tuple[float, float]:
-        return (self.post_w - 2 * self.tenon_shoulder,
-                self.post_d - 2 * self.tenon_shoulder)
-
-    @property
-    def socket_depth(self) -> float:
-        return self.frame_h - self.socket_floor
+    label: str = "Seattle"
+    label_font: str = "Bold"
+    label_raised: bool = False        # engraved (as designed) or raised
+    label_depth: float = LABEL_DEPTH
 
 
 @dataclass
@@ -152,8 +109,28 @@ class FramePart:
         return self.mesh.export(file_type="stl")
 
 
+def fits_tile(tile_w_mm: float, tile_h_mm: float) -> bool:
+    """The V2 frame is made for the Desk Block tile only."""
+    return (abs(tile_w_mm - DESIGN_MAP_MM[0]) < 0.5 and abs(tile_h_mm - DESIGN_MAP_MM[1]) < 0.5)
+
+
 # ---------------------------------------------------------------------------
-# Primitive helpers
+# Assets
+# ---------------------------------------------------------------------------
+@lru_cache(maxsize=None)
+def _load_asset(path: str) -> trimesh.Trimesh:
+    m = trimesh.load(path, force="mesh")
+    if not isinstance(m, trimesh.Trimesh) or len(m.faces) == 0:
+        raise RuntimeError(f"Frame design file is missing or empty: {path}")
+    return m
+
+
+def _asset(path: Path) -> trimesh.Trimesh:
+    return _load_asset(str(path)).copy()
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
 # ---------------------------------------------------------------------------
 def _bool(op: str, meshes: list[trimesh.Trimesh]) -> trimesh.Trimesh:
     fn = {"union": trimesh.boolean.union, "difference": trimesh.boolean.difference}[op]
@@ -175,40 +152,28 @@ def _cyl(r, z0, z1, x=0.0, y=0.0, sections=96) -> trimesh.Trimesh:
 def _prism_x(profile_yz: Polygon, x0: float, x1: float) -> trimesh.Trimesh:
     """Extrude a polygon drawn in the (Y, Z) plane along X from x0 to x1."""
     m = trimesh.creation.extrude_polygon(profile_yz, height=x1 - x0)
-    # local (x, y, z) -> world (y, z, x): a cyclic permutation (det +1).
     rot = np.eye(4)
-    rot[:3, :3] = [[0, 0, 1], [1, 0, 0], [0, 1, 0]]
+    rot[:3, :3] = [[0, 0, 1], [1, 0, 0], [0, 1, 0]]   # local (x,y,z) -> world (y,z,x)
     m.apply_transform(rot)
     m.apply_translation((x0, 0, 0))
     return m
 
 
-def _hull_tenon(w, d, z_top, z_bot, chamfer=0.8) -> trimesh.Trimesh:
-    """Rectangular peg with a chamfered tip so it finds the socket easily."""
-    pts = []
-    for (hw, hd, z) in ((w / 2, d / 2, z_top),
-                        (w / 2, d / 2, z_bot + chamfer),
-                        (w / 2 - chamfer, d / 2 - chamfer, z_bot)):
-        for sx in (-1, 1):
-            for sy in (-1, 1):
-                pts.append((sx * hw, sy * hd, z))
-    return trimesh.convex.convex_hull(np.array(pts))
-
-
 # ---------------------------------------------------------------------------
 # Text -> polygons (matplotlib's bundled DejaVu Sans, no system fonts needed)
 # ---------------------------------------------------------------------------
-def text_polygons(text: str, font: str = "Bold italic"):
-    """Return a shapely (Multi)Polygon outline of ``text`` (1 unit = font size)."""
+def text_polygons(text: str, font: str = "Bold"):
+    """Return a shapely (Multi)Polygon outline of ``text`` (arbitrary units)."""
     from matplotlib.font_manager import FontProperties
     from matplotlib.textpath import TextPath
 
     style = LABEL_FONTS.get(font, LABEL_FONTS["Bold"])
     prop = FontProperties(family="DejaVu Sans", **style)
     path = TextPath((0, 0), text, size=10.0, prop=prop)
-    rings = [r for r in path.to_polygons(closed_only=True) if len(r) >= 3]
     polys = []
-    for r in rings:
+    for r in path.to_polygons(closed_only=True):
+        if len(r) < 3:
+            continue
         p = Polygon(r)
         if not p.is_valid:
             p = p.buffer(0)
@@ -217,17 +182,13 @@ def text_polygons(text: str, font: str = "Bold italic"):
     if not polys:
         return None
     # Even-odd fill: XOR of all contours gives letters with their counters cut out.
-    geom = reduce(lambda a, b: a.symmetric_difference(b), polys)
-    return geom.buffer(0)
+    return reduce(lambda a, b: a.symmetric_difference(b), polys).buffer(0)
 
 
-def _label_mesh(spec: FrameSpec, embed: float) -> trimesh.Trimesh | None:
-    """Letters extruded normal to the chamfer face, positioned on it.
-
-    ``embed`` is how far the solid extends *behind* the face (into the frame).
-    For raised text the solid spans [-embed, +label_depth]; for engraving it
-    spans [-label_depth, +embed] and is subtracted.
-    """
+def _label_mesh(spec: FrameSpec, embed: float = 0.6) -> trimesh.Trimesh | None:
+    """Letters extruded normal to the front chamfer, centred where the design
+    places its name. Raised: spans [-embed, +depth] about the face (unioned);
+    engraved: spans [-depth, +embed] (subtracted)."""
     text = (spec.label or "").strip()
     if not text:
         return None
@@ -235,31 +196,26 @@ def _label_mesh(spec: FrameSpec, embed: float) -> trimesh.Trimesh | None:
     if geom is None or geom.is_empty:
         return None
 
-    a_y = -spec.pocket_l / 2 - spec.chamfer_flat
-    a_z = spec.frame_h
-    b_y = spec.y_front
-    b_z = spec.front_face_h
-    face_len = math.hypot(a_y - b_y, a_z - b_z)
-    v = np.array([0.0, a_y - b_y, a_z - b_z]) / face_len     # up the slope
-    n = np.cross([1.0, 0.0, 0.0], v)                         # out of the face
-    centre = np.array([0.0, (a_y + b_y) / 2, (a_z + b_z) / 2])
+    a = np.array(CHAMFER_A)
+    b = np.array(CHAMFER_B)
+    slope = b - a
+    slope_len = float(np.linalg.norm(slope))
+    v2 = slope / slope_len                                  # up the slope (Y, Z)
+    v = np.array([0.0, v2[0], v2[1]])
+    n = np.cross([1.0, 0.0, 0.0], v)                        # out of the face
+    centre2 = a + v2 * LABEL_CENTER_S
+    centre = np.array([0.0, centre2[0], centre2[1]])
 
     minx, miny, maxx, maxy = geom.bounds
-    max_w = spec.outer_w - 2 * 8.0
-    max_h = min(face_len - 2 * 2.5, 16.0)
-    s = min(max_w / (maxx - minx), max_h / (maxy - miny))
+    s = min(LABEL_HEIGHT / (maxy - miny), LABEL_MAX_W / (maxx - minx))
     geom = affinity.translate(geom, -(minx + maxx) / 2, -(miny + maxy) / 2)
     geom = affinity.scale(geom, s, s, origin=(0, 0))
-    # Drop slivers thinner than a nozzle would print.
-    geom = geom.buffer(-0.15).buffer(0.15)
+    geom = geom.buffer(-0.15).buffer(0.15)                  # drop unprintable slivers
 
-    if spec.label_raised:
-        z0, z1 = -embed, spec.label_depth
-    else:
-        z0, z1 = -spec.label_depth, embed
+    depth = spec.label_depth
+    z0, z1 = (-embed, depth) if spec.label_raised else (-depth, embed)
     parts = []
-    polys = list(geom.geoms) if geom.geom_type == "MultiPolygon" else [geom]
-    for p in polys:
+    for p in (list(geom.geoms) if geom.geom_type == "MultiPolygon" else [geom]):
         if p.is_empty or p.area < 0.05:
             continue
         m = trimesh.creation.extrude_polygon(p, height=z1 - z0)
@@ -280,104 +236,41 @@ def _label_mesh(spec: FrameSpec, embed: float) -> trimesh.Trimesh | None:
 # ---------------------------------------------------------------------------
 # Parts
 # ---------------------------------------------------------------------------
-def _frame_base_assembled(spec: FrameSpec) -> trimesh.Trimesh:
-    H = spec.frame_h
-    x_half = spec.outer_w / 2
-    outline = box(-x_half, spec.y_front, x_half, spec.y_back)
-    if spec.corner_r > 0:
-        outline = outline.buffer(-spec.corner_r).buffer(spec.corner_r, quad_segs=8)
-    body = trimesh.creation.extrude_polygon(outline, height=H)
-
-    # Chamfered name-plate: cut away everything above the slope line from the
-    # back of the flat strip (top) down to the low front face.
-    a = np.array([-spec.pocket_l / 2 - spec.chamfer_flat, H])
-    b = np.array([spec.y_front, spec.front_face_h])
-    d = b - a
-    p0, p1 = a - 0.05 * d, b + 0.3 * d
-    wedge = Polygon([tuple(p0), tuple(p1), (p1[0], H + 20), (p0[0], H + 20)])
-    cutters = [_prism_x(wedge, -x_half - 5, x_half + 5)]
-
-    # Tile pocket.
-    cutters.append(_box(-spec.pocket_w / 2, spec.pocket_w / 2,
-                        -spec.pocket_l / 2, spec.pocket_l / 2,
-                        spec.floor, H + 1))
-    # Push-out hole.
-    if spec.push_hole_d > 0:
-        cutters.append(_cyl(spec.push_hole_d / 2, -1, spec.floor + 1))
-    # Light-arm socket in the back wall.
-    sw, sd = spec.socket_size
-    cutters.append(_box(-sw / 2, sw / 2, spec.post_y - sd / 2, spec.post_y + sd / 2,
-                        H - spec.socket_depth, H + 1))
-    # Lead-in chamfer at the socket mouth (0.6 mm) so the tenon drops in.
-    mouth = trimesh.convex.convex_hull(np.array([
-        (sx * (sw / 2 + o), spec.post_y + sy * (sd / 2 + o), z)
-        for (o, z) in ((0.0, H - 0.6), (0.6, H + 0.01), (0.6, H + 1))
-        for sx in (-1, 1) for sy in (-1, 1)
-    ]))
-    cutters.append(mouth)
-
-    frame = _bool("difference", [body] + cutters)
-
-    letters = _label_mesh(spec, embed=0.6)
+def _frame_base(spec: FrameSpec) -> trimesh.Trimesh:
+    base = _asset(BASE_ASSET)
+    letters = _label_mesh(spec)
     if letters is not None:
-        frame = _bool("union" if spec.label_raised else "difference", [frame, letters])
-    return frame
-
-
-def _light_arm_assembled(spec: FrameSpec) -> trimesh.Trimesh:
-    """Arm in assembled pose with Z=0 at the frame top."""
-    top = spec.light_height
-    pw, pd, py = spec.post_w, spec.post_d, spec.post_y
-    r_in = spec.light_d / 2 + 0.3
-    r_out = r_in + spec.cup_wall
-    # Cup centre: its rear edge overlaps the post's front face by 2 mm.
-    cy = (py - pd / 2) + 2.0 - r_out - spec.light_reach
-
-    post = _box(-pw / 2, pw / 2, py - pd / 2, py + pd / 2, 0, top)
-    arm = _box(-pw / 2, pw / 2, cy, py + pd / 2, top - spec.arm_t, top)
-    head = _cyl(r_out, top - spec.arm_t - spec.cup_depth, top, y=cy)
-    tenon_w, tenon_d = (s - 2 * spec.joint_clearance for s in spec.socket_size)
-    tenon = _hull_tenon(tenon_w, tenon_d, 0.5, -(spec.socket_depth - 0.5))
-    tenon.apply_translation((0, py, 0))
-
-    solid = _bool("union", [post, arm, head, tenon])
-    cutters = [_cyl(r_in, top - spec.arm_t - spec.cup_depth - 1, top - spec.arm_t, y=cy)]
-    if spec.cable_hole_d > 0:
-        cutters.append(_cyl(spec.cable_hole_d / 2, top - spec.arm_t - 1, top + 1, y=cy,
-                            sections=32))
-    return _bool("difference", [solid] + cutters)
+        base = _bool("union" if spec.label_raised else "difference", [base, letters])
+    return base
 
 
 def build_frame_kit(spec: FrameSpec) -> list[FramePart]:
     """Return [frame base, light arm] as print-ready parts."""
-    base_asm = _frame_base_assembled(spec)
+    base_asm = _frame_base(spec)
     base = base_asm.copy()
     base.apply_translation((0, 0, -base.bounds[0][2]))
 
-    arm_asm = _light_arm_assembled(spec)
-    # Print pose: flip upside-down so the flat top of the light cup sits on the
-    # bed; post, cup wall and tenon then all grow straight up (no supports).
+    arm_asm = _asset(ARM_ASSET)
+    # Print pose: flip upside-down onto the flat top of the light disc; the
+    # gusset, post and pin holes then all grow upward (no supports).
     arm = arm_asm.copy()
     arm.apply_transform(trimesh.transformations.rotation_matrix(math.pi, (1, 0, 0)))
     lo, hi = arm.bounds
     arm.apply_translation((-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2]))
 
-    arm_asm_world = arm_asm.copy()
-    arm_asm_world.apply_translation((0, 0, spec.frame_h))
-
-    label = f'"{spec.label}" {"raised" if spec.label_raised else "engraved"}' \
-        if spec.label.strip() else "no label"
+    style = "raised" if spec.label_raised else "engraved"
+    label = f'"{spec.label.strip()}" {style}' if spec.label.strip() else "no name"
     return [
         FramePart(
             name="Frame base", filename_suffix="frame_base", mesh=base,
-            note=f"Print upright, no supports. Name-plate: {label}.",
+            note=f"Print upright, no supports. Front chamfer: {label}.",
             assembled=base_asm,
         ),
         FramePart(
             name="Light arm", filename_suffix="light_arm", mesh=arm,
-            note=f"Exported upside-down (print as-is, no supports). Fits a "
-                 f"{spec.light_d:g} mm puck light; tenon plugs into the base socket.",
-            assembled=arm_asm_world,
+            note="Exported upside-down on the flat top of the light disc (no supports). "
+                 "The post slides into the back slot over the three pins.",
+            assembled=arm_asm,
         ),
     ]
 
@@ -394,13 +287,16 @@ def assembly_preview_png(spec: FrameSpec, parts: list[FramePart],
     ax = fig.add_subplot(111, projection="3d")
     light = np.array([0.4, -0.7, 0.6])
     light /= np.linalg.norm(light)
-
     tris, cols = [], []
 
-    def draw(m, rgb):
-        # Collected into ONE Poly3DCollection so faces depth-sort across parts.
+    def draw(m, rgb, max_edge=8.0):
+        # Collected into ONE Poly3DCollection so faces depth-sort across parts;
+        # big faces are subdivided so the painter's sort stays correct.
         if m is None or len(m.faces) == 0:
             return
+        if len(m.faces) < 60000:
+            vtx, fcs = trimesh.remesh.subdivide_to_size(m.vertices, m.faces, max_edge=max_edge)
+            m = trimesh.Trimesh(vtx, fcs, process=False)
         shade = 0.45 + 0.55 * np.clip(m.face_normals @ light, 0, 1)
         tris.append(m.triangles)
         cols.append(np.clip(np.outer(shade, rgb), 0, 1))
@@ -410,16 +306,11 @@ def assembly_preview_png(spec: FrameSpec, parts: list[FramePart],
     if tile is not None and len(tile.faces):
         t = tile.copy()
         if len(t.faces) > 60000:
-            # Keep the preview snappy: show the tile as its outline block.
-            lo, hi = t.bounds
-            t = _box(lo[0], hi[0], lo[1], hi[1], 0, spec.map_base_mm + 2)
-        t.apply_translation((0, 0, spec.floor))
+            lo, hi = t.bounds   # keep the preview snappy: tile as its outline block
+            t = _box(lo[0], hi[0], lo[1], hi[1], 0, 10.0)
+        t.apply_translation((0, 0, POCKET_FLOOR_Z))
         draw(t, np.array([0.95, 0.95, 0.93]))
-    # Light puck (visual only).
-    r_in = spec.light_d / 2
-    cy = (spec.post_y - spec.post_d / 2) + 2.0 - (r_in + 0.3 + spec.cup_wall) - spec.light_reach
-    puck = _cyl(r_in, spec.frame_h + spec.light_height - spec.arm_t - spec.cup_depth - 4,
-                spec.frame_h + spec.light_height - spec.arm_t, y=cy, sections=48)
+    puck = _cyl(LIGHT_DISC_D / 2 - 5, LIGHT_DISC_BOTTOM_Z - 12, LIGHT_DISC_BOTTOM_Z, sections=48)
     draw(puck, np.array([1.0, 0.98, 0.85]))
     ax.add_collection3d(Poly3DCollection(np.vstack(tris), facecolors=np.vstack(cols),
                                          edgecolors="none", linewidths=0))
