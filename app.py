@@ -246,6 +246,12 @@ def _settings_panel(product: str) -> None:
         )
         level = gp.DETAIL_LEVELS[s["detail_level"]]
         st.caption(level["blurb"])
+        s["roofs"] = st.selectbox(
+            "Roofs", list(gp.ROOF_MODES), disabled=not level["landmarks"],
+            help="'Mapped only' shapes the roofs OpenStreetMap describes. 'Mapped and typical' "
+                 "also gives houses, barns and churches the pitched roof they usually have. "
+                 "Needs detail High or Maximum.",
+        )
         s["overall"] = st.slider(
             "Overall exaggeration ×", 0.5, 4.0, 1.0, 0.1, "%.1f",
             help="Scales every building and landmark by the same factor, keeping their "
@@ -375,6 +381,7 @@ def _generate(md, s: dict) -> dict:
             terrain_exaggeration=s["terrain_exagg"], terrain_cap_mm=s["terrain_cap"],
             include_water=s["water"], include_roads=s["roads"], include_parks=s["parks"],
             road_detail=s["road_detail"], min_feature_mm=s["min_feature"],
+            roof_mode=s["roofs"],
         )
         status.update(label="Downloading landmarks and building the model…"
                       if s["fetch_models"] else "Building the 3D model…")
@@ -416,6 +423,8 @@ def _generate(md, s: dict) -> dict:
         "settings": s, "files": files, "viewer": html, "warnings": warnings,
         "sources": [src for m in meshes for src in m.model_sources],
         "landmarks": sum(t.landmark_count for t in tiles),
+        "heights": (tiles[0].heights_mapped, tiles[0].buildings_total),
+        "roofs": sum(t.roof_count for t in tiles),
         "grounded": sum(t.grounded_count for t in tiles),
         "triangles": sum(m.triangles for m in meshes),
         "has_frame": bool(frame),
@@ -458,9 +467,15 @@ def _show_model(result: dict) -> None:
     facts = [("triangles", result["triangles"])]
     if result["landmarks"]:
         facts.append(("landmarks", result["landmarks"]))
+    if result["roofs"]:
+        facts.append(("shaped roofs", result["roofs"]))
     if result["grounded"]:
         facts.append(("floating parts anchored to the base", result["grounded"]))
     _facts(facts)
+    known, total = result["heights"]
+    if total and known < total:
+        st.caption(f"{known / total:.0%} of building heights here come from OpenStreetMap. "
+                   "The rest are estimated from similar buildings nearby.")
 
 
 def _downloads(result: dict) -> None:

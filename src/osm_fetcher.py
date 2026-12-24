@@ -199,6 +199,12 @@ ATTRACTION_TAGS = {
                  "communications_tower", "campanile"],
 }
 
+# The sea is not a polygon in OSM: only its shoreline is mapped (land on the left
+# of the line). geometry_processor.sea_polygon turns these lines into water.
+COAST_TAGS = {"natural": ["coastline"]}
+# Structures standing in the water: kept solid instead of being carved away.
+PIER_TAGS = {"man_made": ["pier", "breakwater", "groyne", "quay"]}
+
 PARK_TAGS = {
     "leisure": ["park", "garden", "recreation_ground", "pitch", "playground"],
     "landuse": ["grass", "recreation_ground", "village_green", "meadow", "forest"],
@@ -221,6 +227,8 @@ class MapData:
     roads: gpd.GeoDataFrame
     parks: gpd.GeoDataFrame
     attractions: gpd.GeoDataFrame = None      # non-building monuments/statues
+    coastline: gpd.GeoDataFrame = None        # shoreline of the sea (lines)
+    piers: gpd.GeoDataFrame = None            # piers and breakwaters
     notes: list[str] = field(default_factory=list)  # non-fatal fetch warnings
 
     @property
@@ -391,7 +399,8 @@ def fetch_map_data(lat: float, lon: float, radius_m: float) -> MapData:
 
     # ONE combined Overpass request for every layer (was five): one queue slot,
     # one round-trip, one parse. Layers are split locally by their tags.
-    all_tags = _merge_tags(BUILDING_TAGS, WATER_TAGS, ROAD_TAGS, PARK_TAGS, ATTRACTION_TAGS)
+    all_tags = _merge_tags(BUILDING_TAGS, WATER_TAGS, ROAD_TAGS, PARK_TAGS, ATTRACTION_TAGS,
+                           COAST_TAGS, PIER_TAGS)
     everything, err = _fetch_features(lat, lon, radius_m, all_tags)
     if err:
         # Raising (rather than returning empty data) keeps the failure OUT of
@@ -407,7 +416,10 @@ def fetch_map_data(lat: float, lon: float, radius_m: float) -> MapData:
     parks_ll = _layer(everything, PARK_TAGS)
     attractions_ll = _layer(everything, ATTRACTION_TAGS)
 
-    if water_ll.empty:
+    coast_ll = _layer(everything, COAST_TAGS)
+    piers_ll = _layer(everything, PIER_TAGS)
+
+    if water_ll.empty and coast_ll.empty:
         notes.append("No waterways/water bodies found in this area.")
     if roads_ll.empty:
         notes.append("No major roads found in this area.")
@@ -423,6 +435,8 @@ def fetch_map_data(lat: float, lon: float, radius_m: float) -> MapData:
         roads=_project(roads_ll, utm_crs),
         parks=_project(parks_ll, utm_crs),
         attractions=_project(attractions_ll, utm_crs),
+        coastline=_project(coast_ll, utm_crs),
+        piers=_project(piers_ll, utm_crs),
         notes=notes,
     )
 

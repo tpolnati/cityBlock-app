@@ -16,9 +16,9 @@ A Streamlit app that takes a **location + radius + preset** and produces
 2. **Fetch** buildings, waterways, roads, and parks from OSM (cached).
 3. **Project** into a dynamically chosen local UTM zone (metres).
 4. **Validate** — halts with a clear error if no buildings are found.
-5. **Process heights** from `building:levels` / `height` tags (1 level = 3 m;
-   missing buildings get a random 3–9 m height), scaled by the preset's
-   Z-multiplier.
+5. **Process heights** from `height` (metres or feet) / `building:levels` tags
+   (1 level = 3 m), scaled by the preset's Z-multiplier. Buildings without a
+   height are estimated from similar buildings nearby (see *Accuracy*).
 6. **Build geometry** — crop to the frame, union overlapping footprints, buffer
    roads/waterways into polygons, simplify redundant nodes.
 7. **Generate mesh** — solid base plate, extruded buildings, raised park pads,
@@ -64,6 +64,29 @@ a thin base for LED backlighting; Tier 1 uses a thick solid base for a desk piec
 
 ---
 
+## Accuracy
+
+What the model takes from the map, and what it does when the map is silent:
+
+- **Missing heights** use the median of the nearest similar-sized buildings with
+  a real height (within 200 m), or a typical height for the building type. The
+  result page shows what share of heights came from the map.
+- **Roofs** follow `roof:shape`, `roof:height`, `roof:direction` and
+  `roof:orientation`: gabled, hipped, half-hipped, pyramidal, shed, mansard,
+  gambrel, round, dome and onion. Each is cut to the building's real footprint;
+  L- and U-shaped buildings get slopes in 0.2 mm steps. The **Roofs** setting
+  chooses *Mapped and typical* (houses, barns and churches without a mapped roof
+  get a pitched one), *Mapped only*, or *Flat*. Needs detail High or Maximum.
+- **Sea and harbours** are built from OSM's coastline. Piers, breakwaters and
+  buildings in the water stay solid.
+- **Relative heights:** if everything fits under *Tallest feature*, heights are
+  to scale. Otherwise they are eased so the tallest just fits and towers still
+  print at clearly different heights.
+- **3D parts** that don't cover their whole building get the uncovered area
+  filled in as a lower block, so there are no holes at a tower's foot.
+- **Roads** use `width` or `lanes` when mapped. Tunnels and underground
+  buildings are left out.
+
 ## Landmark detail
 
 Major attractions need to be **recognisable** in the print — a flat box where the
@@ -88,7 +111,7 @@ Burj Khalifa should be won't do. The app handles this with three mechanisms:
   radius or centre the search on the attraction to include it.*
 - **Printable height with preserved silhouette.** A landmark's parts are scaled
   *proportionally to that building's own height*, and the overall top is bounded
-  by **Tallest feature** via a smooth `tanh` knee. So an 828 m tower tops out
+  by **Tallest feature** via a smooth curve. So an 828 m tower tops out
   at (say) 50 mm instead of printing a metre tall — while the 200 / 450 / 650 m
   setbacks keep their exact ratios and the spire still reads as the spire. Small
   buildings nearby stay near true-to-scale.
@@ -252,7 +275,7 @@ src/
   geometry_processor.py      shapely/geopandas: crop, union, buffer, simplify, landmark
                              grouping, tiling, terrain draping, scale → mm
   landmark_models.py         Wikidata/Commons + Sketchfab model resolver + stitching (cached)
-  roofs.py                   procedural roof solids (dome, spire, pyramidal, gabled, hipped…)
+  roofs.py                   walls + roof as one solid, cut to the real footprint
   mesh_generator.py          trimesh: base/terrain solid, extrusion, carving, draping,
                              model injection, weld, centering, STL export
   frame_generator.py         modular desk frame kit: name-plate base + plug-in light arm
@@ -299,14 +322,15 @@ detail, height or model options recomputes the mesh only — never the OSM data.
 | Parameter | Location | Default |
 |---|---|---|
 | Level height | `geometry_processor.LEVEL_HEIGHT_M` | 3.0 m |
-| Random height fallback | `geometry_processor.DEFAULT_MIN_M / MAX_M` | 3–9 m |
+| Heights by type (when unmapped) | `geometry_processor.TYPICAL_HEIGHT_M` | by building type |
+| Thinnest spire / flattest roof printed | `geometry_processor.MIN_SPIRE_MM / MIN_ROOF_MM` | 0.8 / 0.3 mm |
 | Detail-level simplify tolerances | `geometry_processor.DETAIL_LEVELS` | 0.0–0.30 m |
 | Max relief height (cap) | `geometry_processor.DEFAULT_MAX_HEIGHT_MM` | 50 mm |
 | Landmark height thresholds | `geometry_processor.LANDMARK_*_HEIGHT_M` | 60 / 120 m |
 | Terrain exaggeration / cap | `geometry_processor.DEFAULT_TERRAIN_EXAGG / _CAP_MM` | 2.0× / 25 mm |
 | Terrain grid / tile resolution | `terrain.fetch_terrain grid_n`, `TERRAIN_TILE_RES` | 56 / 48 |
-| Height bin size | `geometry_processor.HEIGHT_BIN_MM` | 0.5 mm |
-| Road / waterway widths | `geometry_processor.ROAD_WIDTH_M / WATERWAY_WIDTH_M` | by OSM class |
+| Height bin size | `geometry_processor.HEIGHT_BIN_MM` | 0.2 mm |
+| Road / waterway widths | `geometry_processor.ROAD_WIDTH_M / WATERWAY_WIDTH_M` | by OSM class, unless mapped |
 | Raised road height | `mesh_generator.ROAD_RAISE_MM` | 0.6 mm |
 | Bridge clearance / deck / pier spacing | `mesh_generator.BRIDGE_CLEARANCE_MM / _DECK_MM / _PIER_SPACING_MM` | 2.2 / 0.9 / 16 mm |
 | Print support max span / post size | `mesh_generator.SUPPORT_MAX_SPAN_MM / SUPPORT_POST_MM` | 8 / 0.9 mm |

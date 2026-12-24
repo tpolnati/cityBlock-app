@@ -23,6 +23,7 @@ import math
 from dataclasses import dataclass, field
 
 import mapbox_earcut as earcut
+import manifold3d
 import numpy as np
 import trimesh
 
@@ -291,7 +292,7 @@ def _drape_layer(geom, sampler, z_offset: float, thickness: float,
                 continue
             base_z = np.array([sampler(x, y) + z_offset for x, y in v2d])
             top = np.column_stack([v2d[:, 0], v2d[:, 1], base_z + thickness])
-            bot = np.column_stack([v2d[:, 0], v2d[:, 1], base_z])
+            bot = np.column_stack([v2d[:, 0], v2d[:, 1], base_z - EMBED_MM])   # sunk in, so it fuses
             m = len(v2d)
             verts = np.vstack([top, bot])
             faces = [[a, b, c] for a, b, c in tris]                       # top
@@ -301,6 +302,7 @@ def _drape_layer(geom, sampler, z_offset: float, thickness: float,
             try:
                 mesh = trimesh.Trimesh(vertices=verts, faces=np.asarray(faces), process=True)
                 if not mesh.is_empty and len(mesh.faces):
+                    mesh.fix_normals()           # the weld needs every face pointing out
                     meshes.append(mesh)
             except Exception:  # noqa: BLE001
                 continue
@@ -539,10 +541,10 @@ def _build_bridge(line_mm, width_mm: float, ground_fn, add_supports: bool = True
 # ---------------------------------------------------------------------------
 # Tile assembly
 # ---------------------------------------------------------------------------
-def _build_landmark(lm: LandmarkRecord, ground: float, *,
+def _build_landmark(lm: LandmarkRecord, ground: float, clip, *,
                     fetch_models: bool, sketchfab_token: str | None):
     """Return (meshes, source_note). Tries a detailed downloaded model, else
-    falls back to extruded walls plus an optional procedural roof."""
+    falls back to the walls and roofs described by the map data."""
     # 1) Detailed model injection (Wikidata/Commons -> Sketchfab).
     if fetch_models and (lm.qid or (lm.name and sketchfab_token)):
         try:
@@ -561,23 +563,28 @@ def _build_landmark(lm: LandmarkRecord, ground: float, *,
             if placed is not None and len(placed.faces) > 0:
                 return [placed], f"{lm.name or lm.qid}: {source}"
 
-    # 2) Procedural fallback: extruded walls (+ roof if tagged).
+    # 2) No model: the building's own walls and roofs from the map data.
     meshes = []
-    for z_bottom, z_top, geom in lm.wall_pieces:
-        height = (z_top - z_bottom) + EMBED_MM
-        if height <= 0:
-            continue
-        wm = _extrude(geom, height, z0=ground + z_bottom - EMBED_MM)
-        if wm is not None:
-            meshes.append(wm)
-    if lm.roof_shape and lm.roof_height_mm > 0:
-        roof = roofs.build_roof(
-            lm.footprint_mm, ground + lm.roof_base_mm - EMBED_MM,
-            lm.roof_shape, lm.roof_height_mm + EMBED_MM, lm.roof_direction,
-        )
-        if roof is not None:
-            meshes.append(roof)
+    piece_roofs = lm.piece_roofs or [None] * len(lm.wall_pieces)
+    for piece, roof in zip(lm.wall_pieces, piece_roofs):
+        meshes.extend(_build_piece(piece, roof, ground, clip))
     return meshes, None
+
+
+def _build_piece(piece, roof, ground: float, clip) -> list[trimesh.Trimesh]:
+    """One building piece (z_bottom, z_top, footprint), with its roof if it has one."""
+    z_bottom, z_top, geom = piece
+    if z_top <= z_bottom:
+        return []
+    z0, top = ground + z_bottom - EMBED_MM, ground + z_top
+    if roof is not None:
+        eaves = top - roof.rise_mm
+        shaped = roofs.build_roofed(roof.whole, z0, eaves, top, roof.shape, _prism_arrays,
+                                    direction=roof.direction, across=roof.across, clip=clip)
+        if shaped:
+            return shaped
+    flat = _extrude(geom, top - z0, z0=z0)
+    return [flat] if flat is not None else []
 
 
 def build_tile(tile: TileGeom, *, carve_water: bool = True, engrave_roads: bool = False,
@@ -654,21 +661,17 @@ def build_tile(tile: TileGeom, *, carve_water: bool = True, engrave_roads: bool 
         if bm is not None:
             parts.append(bm)
 
-    # --- Generic 3D parts (not named landmarks): stacked z_bottom..z_top -------
-    for z_bottom, z_top, geom in tile.detail_buildings:
-        height = (z_top - z_bottom) + EMBED_MM
-        if height <= 0:
-            continue
-        g0 = centroid_ground(geom)
-        dm = _extrude(geom, height, z0=g0 + z_bottom - EMBED_MM)
-        if dm is not None:
-            parts.append(dm)
+    # --- Roofed buildings and 3D parts: stacked z_bottom..z_top ----------------
+    clip = (tile.size_w_mm / 2.0, tile.size_h_mm / 2.0)
+    detail_roofs = tile.detail_roofs or [None] * len(tile.detail_buildings)
+    for piece, roof in zip(tile.detail_buildings, detail_roofs):
+        parts.extend(_build_piece(piece, roof, centroid_ground(piece[2]), clip))
 
     # --- Named landmarks: detailed model injection or procedural fallback ------
     for lm in tile.landmarks:
         g0 = ground(lm.centroid_mm[0], lm.centroid_mm[1])
         meshes, source = _build_landmark(
-            lm, g0, fetch_models=fetch_models, sketchfab_token=sketchfab_token)
+            lm, g0, clip, fetch_models=fetch_models, sketchfab_token=sketchfab_token)
         parts.extend(meshes)
         if source:
             sources.append(source)
@@ -679,6 +682,8 @@ def build_tile(tile: TileGeom, *, carve_water: bool = True, engrave_roads: bool 
             mesh = trimesh.boolean.union(parts)
             if mesh is None or mesh.is_empty:
                 mesh = trimesh.util.concatenate(parts)
+            else:
+                mesh = _drop_slivers(mesh)
         except Exception:                # noqa: BLE001
             mesh = trimesh.util.concatenate(parts)
     else:
@@ -686,6 +691,23 @@ def build_tile(tile: TileGeom, *, carve_water: bool = True, engrave_roads: bool 
 
     _finalize(mesh)
     return TileMesh(name=tile.name, mesh=mesh, model_sources=sources)
+
+
+def _drop_slivers(mesh: trimesh.Trimesh, tolerance_mm: float = 0.002) -> trimesh.Trimesh:
+    """Collapse hair-thin steps (far below printer resolution) left by the weld.
+
+    Two surfaces a rounding error apart otherwise end up sharing edges, which
+    slicers report as a non-manifold model.
+    """
+    solid = manifold3d.Manifold(manifold3d.Mesh64(
+        np.ascontiguousarray(mesh.vertices, dtype=np.float64),
+        np.ascontiguousarray(mesh.faces, dtype=np.uint64)))
+    if solid.status() != manifold3d.Error.NoError:
+        return mesh
+    out = solid.simplify(tolerance_mm).to_mesh64()
+    if len(out.tri_verts) == 0:
+        return mesh
+    return trimesh.Trimesh(np.asarray(out.vert_properties)[:, :3], np.asarray(out.tri_verts), process=False)
 
 
 def _finalize(mesh: trimesh.Trimesh) -> None:

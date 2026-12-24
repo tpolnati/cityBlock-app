@@ -32,7 +32,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 import geopandas as gpd
+import numpy as np
 import pandas as pd
+import shapely
 from pyproj import Transformer
 from shapely.affinity import scale as shp_scale
 from shapely.affinity import translate as shp_translate
@@ -46,9 +48,8 @@ from src.osm_fetcher import MapData
 # Tunables
 # ---------------------------------------------------------------------------
 LEVEL_HEIGHT_M = 3.0            # 1 building level == 3 metres (per brief)
-DEFAULT_MIN_M = 3.0            # random fallback height range (metres)
-DEFAULT_MAX_M = 9.0
-HEIGHT_BIN_MM = 0.5            # height quantisation for bulk footprint unioning
+MAX_REAL_HEIGHT_M = 900.0       # taller than any building: treat the tag as a typo
+HEIGHT_BIN_MM = 0.2            # height quantisation (one print layer) for footprint unioning
 MIN_BUILDING_MM = 0.6            # floor on printed building height (mm)
 MIN_PART_MM = 0.4            # floor on printed thickness of a single 3D part
 DEFAULT_MAX_HEIGHT_MM = 50.0     # printable ceiling for the tallest feature (0 = off)
@@ -68,19 +69,47 @@ LANDMARK_NAMED_HEIGHT_M = 60.0    # a *named* building this tall is a landmark
 LANDMARK_ANY_HEIGHT_M = 120.0     # anything this tall is a landmark regardless
 LANDMARK_MANMADE = {"tower", "monument", "obelisk", "statue", "lighthouse", "campanile"}
 
-# Standalone attractions (statues/monuments that aren't buildings).
-MONUMENT_DEFAULT_HEIGHT_M = 30.0  # fallback print height for an untagged monument
-MONUMENT_POINT_RADIUS_M = 6.0     # footprint radius given to a point attraction
-MONUMENT_MAX_AREA_M2 = 8000.0     # skip huge attraction areas (theme parks etc.)
-DEFAULT_MIN_FEATURE_MM = 0.1      # thinner printed features are removed (unprintable)
-
-# Default share of a building's printed height given to its roof when the OSM
-# roof:height tag is missing, keyed by roof shape.
-DEFAULT_ROOF_FRAC = {
-    "spire": 0.55, "pyramidal": 0.5, "cone": 0.5, "round": 0.5,
-    "dome": 0.4, "onion": 0.45,
-    "gabled": 0.35, "pitched": 0.35, "hipped": 0.3, "skillion": 0.3,
+# Standalone attractions (statues/monuments that aren't buildings), when OSM has
+# no height: (height, footprint radius) in metres.
+MONUMENT_SIZE_M = {
+    "tower": (30.0, 4.0), "lighthouse": (25.0, 4.0), "obelisk": (25.0, 2.5),
+    "communications_tower": (60.0, 4.0), "campanile": (30.0, 4.0),
+    "monument": (15.0, 4.0), "statue": (8.0, 2.0), "memorial": (6.0, 2.0),
+    "artwork": (4.0, 1.5), "other": (8.0, 3.0),
 }
+MONUMENT_MAX_AREA_M2 = 8000.0     # skip huge attraction areas (theme parks etc.)
+# Attractions with nothing standing up to print.
+FLAT_MEMORIALS = {"plaque", "blue_plaque", "stolperstein", "bench", "stone", "plate", "pavement plaque"}
+FLAT_ARTWORK = {"mural", "graffiti", "mosaic", "painting", "azulejo", "tilework", "relief", "stencil"}
+NOTABLE_MONUMENT_M = (30.0, 6.0)  # a monument famous enough to have a Wikidata entry
+
+# Heights for buildings OSM has no height for, used when no similar neighbour
+# has one either (metres).
+TYPICAL_HEIGHT_M = {
+    "garage": 3.0, "garages": 3.0, "shed": 2.7, "carport": 2.7, "hut": 2.7, "kiosk": 3.0,
+    "roof": 4.5, "greenhouse": 3.5, "service": 3.0, "toilets": 3.0, "container": 2.7,
+    "house": 7.0, "detached": 7.0, "semidetached_house": 7.5, "terrace": 8.5,
+    "bungalow": 5.0, "cabin": 4.5, "farm": 7.0, "barn": 8.0,
+    "apartments": 15.0, "residential": 11.0, "dormitory": 14.0, "hotel": 20.0,
+    "office": 18.0, "commercial": 11.0, "retail": 6.5, "supermarket": 7.0,
+    "industrial": 9.0, "warehouse": 9.0, "school": 10.0, "university": 14.0,
+    "hospital": 18.0, "church": 15.0, "chapel": 9.0, "cathedral": 30.0, "mosque": 14.0,
+    "temple": 12.0, "synagogue": 12.0, "stadium": 25.0, "train_station": 13.0,
+}
+SMALL_BUILDINGS = {"garage", "garages", "shed", "carport", "hut", "kiosk", "roof",
+                   "greenhouse", "service", "toilets", "container"}
+NEIGHBOUR_RADIUS_M = 200.0        # how far to look for buildings with a real height
+# Building types that nearly always have a pitched roof, for "Mapped and typical".
+PITCHED_TYPES = {"house", "detached", "semidetached_house", "bungalow", "cabin", "farm",
+                 "barn", "church", "chapel"}
+ROOF_MODES = ("Mapped and typical", "Mapped only", "Flat")
+DEFAULT_ROOF_MODE = ROOF_MODES[0]
+MIN_ROOF_MM = 0.3                 # flatter than this can't be seen in a print
+# Spires, masts and pinnacles thinner than this are widened so a nozzle can lay
+# them down instead of the slicer dropping them.
+MIN_SPIRE_MM = 0.8
+LANE_WIDTH_M = 3.3
+DEFAULT_MIN_FEATURE_MM = 0.1      # thinner printed features are removed (unprintable)
 
 # Detail Level presets. ``use_parts`` enables Simple-3D-Buildings detail;
 # ``simplify_*`` are shapely tolerances in metres (0 = no simplification).
@@ -158,10 +187,19 @@ class LandmarkRecord:
     max_footprint_mm: float                 # real footprint extent (clamps model width)
     footprint_mm: object                    # shapely geometry (union of the group)
     wall_pieces: list[tuple[float, float, object]] = field(default_factory=list)
-    roof_shape: str | None = None
-    roof_base_mm: float = 0.0               # z (above base top) where the roof starts
-    roof_height_mm: float = 0.0
-    roof_direction: float | None = None
+    # One entry per wall piece: a RoofSpec, or None for a flat top.
+    piece_roofs: list = field(default_factory=list)
+
+
+@dataclass
+class RoofSpec:
+    """How to shape the top of one piece (see ``roofs.build_roofed``)."""
+
+    shape: str
+    rise_mm: float                          # printed roof height, eaves to top
+    whole: object                           # full footprint in mm, before the tile crop
+    direction: float | None = None
+    across: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +217,7 @@ class TileGeom:
     building_bins: list[tuple[float, object]] = field(default_factory=list)
     # Generic 3D parts (not a named landmark): (z_bottom_mm, z_top_mm, geometry).
     detail_buildings: list[tuple[float, float, object]] = field(default_factory=list)
+    detail_roofs: list = field(default_factory=list)      # RoofSpec | None, same order
     # Named landmarks grouped for detailed-model injection / roof reconstruction.
     landmarks: list[LandmarkRecord] = field(default_factory=list)
     water: object | None = None
@@ -190,6 +229,9 @@ class TileGeom:
     terrain: object | None = None
     # Raised parts that had nothing holding them up and were extended to the base.
     grounded_count: int = 0
+    # Where the heights came from, for the whole map.
+    buildings_total: int = 0
+    heights_mapped: int = 0
 
     @property
     def building_count_bins(self) -> int:
@@ -198,6 +240,11 @@ class TileGeom:
     @property
     def detail_count(self) -> int:
         return len(self.detail_buildings) + sum(len(lm.wall_pieces) for lm in self.landmarks)
+
+    @property
+    def roof_count(self) -> int:
+        return sum(r is not None for r in self.detail_roofs) + sum(
+            r is not None for lm in self.landmarks for r in lm.piece_roofs)
 
     @property
     def landmark_count(self) -> int:
@@ -219,14 +266,25 @@ def project_center(center_latlon: tuple[float, float], utm_crs: str) -> tuple[fl
 # Tag parsing
 # ---------------------------------------------------------------------------
 def _parse_float(value) -> float | None:
-    """Best-effort parse of an OSM numeric tag like '12', '12 m', '12.5'."""
+    """Best-effort parse of a plain OSM number like '12', '12.5' or '3;4'."""
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
-    try:
-        token = str(value).strip().split()[0].replace(",", ".")
-        return float(token)
-    except (ValueError, IndexError):
+    match = re.search(r"-?\d+(?:[.,]\d+)?", str(_first(value)))
+    return float(match.group(0).replace(",", ".")) if match else None
+
+
+def _parse_metres(value) -> float | None:
+    """An OSM length in metres: '12', '12 m', '120 ft', "98'6\"" all work."""
+    number = _parse_float(value)
+    if number is None:
         return None
+    text = str(_first(value)).lower()
+    feet = re.search(r"(-?\d+(?:[.,]\d+)?)\s*(?:'|\u2019|\u2032|ft|feet|foot)"
+                     r"\s*(?:(\d+(?:[.,]\d+)?)\s*(?:\"|\u201d|\u2033|in|$))?", text)
+    if feet:
+        inches = float((feet.group(2) or "0").replace(",", "."))
+        number = (float(feet.group(1).replace(",", ".")) + inches / 12.0) * 0.3048
+    return number
 
 
 def _truthy(value) -> bool:
@@ -287,33 +345,105 @@ def is_attraction(row) -> bool:
     return any(_truthy(_get(row, k)) for k in ("tourism", "historic", "man_made"))
 
 
-def building_z_range(row, rng: random.Random) -> tuple[float, float]:
-    """Real-world (z_bottom, z_top) in metres for a building, part or monument.
+def mapped_height(row) -> float | None:
+    """The real top of a building in metres, from its own tags; None if unmapped."""
+    top = _parse_metres(_get(row, "height")) or _parse_metres(_get(row, "building:height"))
+    if top is None or top <= 0:
+        levels = _parse_float(_get(row, "building:levels"))
+        if levels is None or levels <= 0:
+            return None
+        # building:levels leaves out the floors inside the roof.
+        top = (levels + max(_parse_float(_get(row, "roof:levels")) or 0.0, 0.0)) * LEVEL_HEIGHT_M
+    return top if top <= MAX_REAL_HEIGHT_M else None
 
-    ``height`` / ``building:levels`` give the top; ``min_height`` / ``min_level``
-    give the floating base of an upper 3D part. Missing tops fall back to a
-    monument default for attractions, else a random 3–9 m so plain buildings
-    still have relief.
-    """
-    top = _parse_float(_get(row, "height"))
-    if top is None:
-        lv = _parse_float(_get(row, "building:levels"))
-        if lv and lv > 0:
-            top = lv * LEVEL_HEIGHT_M
 
-    bottom = _parse_float(_get(row, "min_height"))
+def mapped_bottom(row) -> float:
+    """How high above the ground a part starts (``min_height`` / ``min_level``)."""
+    bottom = _parse_metres(_get(row, "min_height"))
     if bottom is None:
-        ml = _parse_float(_get(row, "min_level"))
-        if ml and ml > 0:
-            bottom = ml * LEVEL_HEIGHT_M
-    bottom = max(0.0, bottom or 0.0)
+        bottom = (_parse_float(_get(row, "min_level")) or 0.0) * LEVEL_HEIGHT_M
+    return max(0.0, bottom)
 
-    if top is None or top <= bottom:
-        if is_attraction(row):
-            top = bottom + MONUMENT_DEFAULT_HEIGHT_M
-        else:
-            top = bottom + rng.uniform(DEFAULT_MIN_M, DEFAULT_MAX_M)
-    return bottom, top
+
+def _kind(row, key: str = "building") -> str:
+    value = _first(_get(row, key))
+    return str(value).strip().lower() if _truthy(value) else ""
+
+
+def monument_kind(row) -> str | None:
+    """What a standalone attraction is, or None if there is nothing to print."""
+    man_made, historic, tourism = (_kind(row, k) for k in ("man_made", "historic", "tourism"))
+    if man_made in MONUMENT_SIZE_M:
+        return man_made
+    if _kind(row, "memorial") in FLAT_MEMORIALS or _kind(row, "artwork_type") in FLAT_ARTWORK:
+        return None
+    if "statue" in (_kind(row, "memorial"), _kind(row, "artwork_type")):
+        return "statue"
+    if historic in MONUMENT_SIZE_M:
+        return historic
+    if tourism == "artwork":
+        return "artwork"
+    if historic == "castle" or tourism == "attraction":
+        return "other" if _truthy(_get(row, "wikidata")) or _get_height(row) else None
+    return "other" if _get_height(row) else None      # viewpoints, ruins, dig sites
+
+
+def _get_height(row) -> float | None:
+    return _parse_metres(_get(row, "height"))
+
+
+def monument_size(row) -> tuple[float, float]:
+    """(height, footprint radius) in metres for a standalone attraction."""
+    kind = monument_kind(row) or "other"
+    height, radius = MONUMENT_SIZE_M[kind]
+    if kind not in ("artwork", "memorial", "other") and _truthy(_get(row, "wikidata")):
+        height, radius = max(height, NOTABLE_MONUMENT_M[0]), max(radius, NOTABLE_MONUMENT_M[1])
+    real = _get_height(row)
+    if real and 0 < real <= MAX_REAL_HEIGHT_M:
+        height, radius = real, max(radius, min(real * 0.12, 8.0))
+    return height, radius
+
+
+def estimate_heights(work: gpd.GeoDataFrame, tops: list) -> list[float]:
+    """Fill in missing heights from similar buildings nearby.
+
+    A building without a height gets the median of its nearest neighbours of
+    similar size that do have one: a block of five-storey buildings with one
+    unmapped lot is filled with a five-storey building. Garages and sheds use
+    their typical height, and so does anything with too few neighbours to go by.
+    """
+    known = np.array([t is not None for t in tops])
+    if known.all():
+        return list(tops)
+    geoms = np.asarray(work.geometry.values, dtype=object)
+    points, areas = shapely.centroid(geoms), np.maximum(shapely.area(geoms), 1.0)
+    kinds = [_kind(row) for _, row in work.iterrows()]
+    ordinary = np.array([k not in SMALL_BUILDINGS for k in kinds])
+    pool = np.flatnonzero(known & ordinary)
+    pool_h = np.array([tops[i] for i in pool], dtype=float)
+    tree = shapely.STRtree(points[pool]) if len(pool) else None
+
+    out = list(tops)
+    for i in np.flatnonzero(~known):
+        area = areas[i]
+        typical = TYPICAL_HEIGHT_M.get(kinds[i])
+        if typical is None:
+            typical = 3.0 if area < 35 else 7.0 if area < 200 else 10.0 if area < 1000 else 12.0
+        elif kinds[i] in SMALL_BUILDINGS:
+            out[i] = typical
+            continue
+        if tree is not None and area >= 35:
+            near = tree.query(points[i], predicate="dwithin", distance=NEIGHBOUR_RADIUS_M)
+            ratio = areas[pool[near]] / area
+            near = near[(ratio > 1 / 3) & (ratio < 3)]
+            if len(near) >= 3:
+                order = np.argsort(shapely.distance(points[pool[near]], points[i]))[:9]
+                out[i] = float(np.median(pool_h[near[order]]))
+                continue
+        # A little variety, always the same for the same building.
+        jitter = random.Random(f"{points[i].x:.0f},{points[i].y:.0f}").uniform(0.88, 1.12)
+        out[i] = typical * jitter
+    return out
 
 
 def is_landmark(row, top_m: float) -> bool:
@@ -342,7 +472,7 @@ def _buffer_layer(gdf: gpd.GeoDataFrame, width_for_row, default_width: float):
     pieces = []
     for _, row in gdf.iterrows():
         geom = row.geometry
-        if geom is None or geom.is_empty:
+        if geom is None or geom.is_empty or _is_buried(row):
             continue
         gtype = geom.geom_type
         if gtype in ("LineString", "MultiLineString"):
@@ -358,11 +488,26 @@ def _buffer_layer(gdf: gpd.GeoDataFrame, width_for_row, default_width: float):
     return merged if not merged.is_empty else None
 
 
+def _is_buried(row) -> bool:
+    """Tunnels, culverts and underground structures: nothing to see from above."""
+    tunnel = _kind(row, "tunnel")
+    if tunnel and tunnel != "building_passage":
+        return True
+    if _kind(row, "location") == "underground":
+        return True
+    layer = _parse_float(_get(row, "layer"))
+    return layer is not None and layer < 0 and _truthy(_get(row, "building"))
+
+
 def _road_width(row) -> float:
-    hw = _get(row, "highway")
-    if isinstance(hw, list):
-        hw = hw[0] if hw else None
-    return ROAD_WIDTH_M.get(hw, ROAD_WIDTH_DEFAULT_M)
+    """Mapped width, else lane count, else the typical width for the road's class."""
+    typical = ROAD_WIDTH_M.get(_first(_get(row, "highway")), ROAD_WIDTH_DEFAULT_M)
+    width = _parse_metres(_get(row, "width"))
+    if width is None:
+        lanes = _parse_float(_get(row, "lanes"))
+        width = lanes * LANE_WIDTH_M if lanes else None
+    # Bad tags exist: stay within sight of what this class of road looks like.
+    return min(max(width, typical * 0.5), max(typical * 2.5, 12.0)) if width else typical
 
 
 def _iter_lines(geom):
@@ -395,7 +540,9 @@ def _build_roads(gdf: gpd.GeoDataFrame, min_rank: int):
         rank = ROAD_CLASS_RANK.get(hw)
         if rank is None or rank < min_rank:
             continue
-        width = ROAD_WIDTH_M.get(hw, ROAD_WIDTH_DEFAULT_M)
+        if _is_buried(row):
+            continue                             # tunnels don't show on the surface
+        width = _road_width(row)
         gtype = geom.geom_type
         is_bridge = _truthy(_get(row, "bridge")) and rank >= BRIDGE_MIN_RANK
         # Short overpasses stay part of the road network (flush, no separate deck)
@@ -428,12 +575,81 @@ def _water_width(row) -> float:
     ww = _get(row, "waterway")
     if isinstance(ww, list):
         ww = ww[0] if ww else None
+    width = _parse_metres(_get(row, "width"))
+    if width and 0.5 <= width <= 500:
+        return width
     return WATERWAY_WIDTH_M.get(ww, WATERWAY_WIDTH_DEFAULT_M)
+
+
+def sea_polygon(md: MapData):
+    """The sea inside the fetched square, built from OSM's coastline, or None.
+
+    OSM maps only the shoreline, drawn with land on its left. The lines cut the
+    square into regions; a region is sea when the shoreline around it has it on
+    the right-hand side.
+    """
+    coast = getattr(md, "coastline", None)
+    if coast is None or coast.empty:
+        return None
+    cx, cy = project_center(md.center_latlon, md.utm_crs)
+    r = md.radius_m
+    square = box(cx - r, cy - r, cx + r, cy + r)
+    lines = []
+    for geom in coast.geometry:
+        if geom is None or geom.is_empty:
+            continue
+        for part in getattr(geom, "geoms", [geom]):
+            if part.geom_type == "Polygon":
+                lines.append(shapely.LineString(part.exterior.coords))
+            elif part.geom_type == "LineString":
+                lines.append(part)
+    inside = [ln for g in lines for ln in _iter_lines(g.intersection(square))]
+    if not inside:
+        return None
+    noded = unary_union([square.exterior, *inside])
+    regions = [g for g in shapely.polygonize([noded]).geoms if g.area > 1.0]
+
+    # Sample both sides of the shoreline, segment by segment.
+    starts, ends = [], []
+    for line in lines:
+        xy = shapely.get_coordinates(shapely.segmentize(line, 25.0))
+        starts.append(xy[:-1])
+        ends.append(xy[1:])
+    a, b = np.vstack(starts), np.vstack(ends)
+    length = np.linalg.norm(b - a, axis=1)
+    keep = length > 0.01
+    a, b, length = a[keep], b[keep], length[keep]
+    mid = (a + b) / 2
+    normal = np.column_stack([b[:, 1] - a[:, 1], a[:, 0] - b[:, 0]]) / length[:, None]
+    right_pt, left_pt = mid + normal * 0.2, mid - normal * 0.2
+    sea = []
+    for region in regions:
+        shapely.prepare(region)
+        right = length[shapely.contains_xy(region, right_pt)].sum()
+        left = length[shapely.contains_xy(region, left_pt)].sum()
+        if right > 4 * left:                     # clear-cut only: gaps in the data stay land
+            sea.append(region)
+    return unary_union(sea) if sea else None
+
+
+def pier_polygon(md: MapData):
+    """Piers and breakwaters as polygons (lines get a typical width), or None."""
+    return _buffer_layer(getattr(md, "piers", None),
+                         lambda row: _parse_metres(_get(row, "width")), 5.0)
 
 
 # ---------------------------------------------------------------------------
 # Small geometry utilities
 # ---------------------------------------------------------------------------
+def _robust_union(geoms):
+    """Union that survives self-intersecting OSM outlines."""
+    valid = shapely.make_valid(np.asarray(list(geoms), dtype=object))
+    try:
+        return shapely.union_all(valid)
+    except shapely.errors.GEOSException:
+        return shapely.union_all(valid, grid_size=0.01)
+
+
 def _only_polygons(geom):
     if geom is None or geom.is_empty:
         return None
@@ -462,17 +678,18 @@ def _open_min_feature(geom, min_mm: float):
     return opened if (opened is not None and not opened.is_empty) else None
 
 
-def _soft_cap(height_mm: float, cap_mm: float) -> float:
-    """Smoothly bound a height toward ``cap_mm`` while staying near-linear when low.
+def height_curve(tallest_mm: float, cap_mm: float):
+    """How real (scaled) heights map to printed heights, for one map.
 
-    Uses ``cap * tanh(h / cap)``: a 5 mm feature under a 50 mm cap is essentially
-    unchanged, but an 800 m skyscraper asymptotes toward the cap instead of
-    printing a metre tall — and because the map is monotonic, stacked setbacks
-    keep their relative proportions, so a landmark's silhouette survives.
+    If everything fits under ``cap_mm``, heights are exactly to scale. Otherwise
+    the tallest building prints at the cap and the rest are eased down by
+    ``h / (1 + h/k)``: low buildings stay near true scale and towers keep clearly
+    different heights, instead of all flattening out near the cap.
     """
-    if cap_mm <= 0 or height_mm <= 0:
-        return height_mm
-    return cap_mm * math.tanh(height_mm / cap_mm)
+    if cap_mm <= 0 or tallest_mm <= cap_mm:
+        return lambda h: h
+    k = cap_mm * tallest_mm / (tallest_mm - cap_mm)
+    return lambda h: h / (1.0 + h / k) if h > 0 else h
 
 
 def _to_tile_mm(geom, tcx_m: float, tcy_m: float, scale: float):
@@ -515,136 +732,242 @@ def _landmark_key(qid, name, fallback: str) -> str:
     return fallback
 
 
-def _roof_frac(shape, roof_h_m, total_m) -> float:
-    """Fraction of a building's height occupied by its roof."""
-    if not shape or shape not in roofs.SUPPORTED_SHAPES:
-        return 0.0
-    if roof_h_m and total_m and total_m > 0:
-        return max(0.05, min(0.7, roof_h_m / total_m))
-    return DEFAULT_ROOF_FRAC.get(shape, 0.35)
+def _default_rise_m(shape: str, raw: str, half_width: float, body: float) -> float:
+    """Typical roof height (metres) for a shape on a building this wide."""
+    if shape == "pyramidal":
+        rise = body * 0.55 if raw in ("spire", "cone", "conical") else half_width * 0.7
+    else:
+        rise = half_width * {"dome": 1.0, "onion": 1.3, "round": 0.6, "gambrel": 0.8,
+                             "skillion": 0.35}.get(shape, 0.6)
+        if shape == "mansard":
+            rise = min(max(rise, 2.5), 4.0)
+    return min(rise, body * 0.6)
 
 
-def _annotate(buildings: gpd.GeoDataFrame, level: dict, seed: int) -> gpd.GeoDataFrame:
-    """Add per-row geometry/identity/height columns used by all later stages."""
-    rng = random.Random(seed)
+def _local_roofs(work: gpd.GeoDataFrame) -> dict[str, str | None]:
+    """The usual roof per building type here, learned from the buildings that have one mapped."""
+    if "roof:shape" not in work.columns or "building" not in work.columns:
+        return {}
+    shapes: dict[str, list] = defaultdict(list)
+    for kind, shape in zip(work["building"], work["roof:shape"]):
+        shape = roof_shape_of(shape)
+        if shape and _truthy(kind):
+            shapes[str(_first(kind)).lower()].append(roofs.SHAPE_ALIASES.get(shape))
+    out: dict[str, str | None] = {}
+    for kind, seen in shapes.items():
+        common = max(set(seen), key=seen.count)
+        needed = 20 if kind == "yes" else 5
+        if len(seen) >= needed and seen.count(common) >= 0.6 * len(seen):
+            out[kind] = common
+    return out
+
+
+def _annotate(buildings: gpd.GeoDataFrame, level: dict, roof_mode: str) -> gpd.GeoDataFrame:
+    """Add per-row geometry/identity/height/roof columns used by all later stages."""
     want_landmarks = level["landmarks"]
     work = buildings.copy()
+    rows = [row for _, row in work.iterrows()]
+    attraction = [is_attraction(row) for row in rows]
+    is_part = [_truthy(_get(r, "building:part")) and not _truthy(_get(r, "building")) for r in rows]
+    mapped = [monument_size(r)[0] if a else mapped_height(r) for r, a in zip(rows, attraction)]
 
-    cols = {k: [] for k in (
-        "_is_part", "_is_outline", "zb_m", "zt_m", "_landmark",
-        "lm_qid", "lm_name", "roof_shape", "roof_height_m", "roof_dir", "roof_frac",
-    )}
-    for _, row in work.iterrows():
-        part = _truthy(_get(row, "building:part")) and not _truthy(_get(row, "building"))
-        outline = _truthy(_get(row, "building"))
-        b, t = building_z_range(row, rng)
-        shape = roof_shape_of(_get(row, "roof:shape"))
-        rh = _parse_float(_get(row, "roof:height"))
-        # Give untagged monuments/statues a tapered obelisk marker so they read
-        # as landmarks even when no detailed model is downloaded.
-        if shape is None and is_attraction(row):
-            shape = "pyramidal"
-        cols["_is_part"].append(part)
-        cols["_is_outline"].append(outline or not part)
-        cols["zb_m"].append(b)
-        cols["zt_m"].append(t)
-        cols["_landmark"].append(want_landmarks and is_landmark(row, t))
+    # Estimates look at whole buildings only; a part without a height is settled
+    # later from the building it belongs to.
+    tops = list(mapped)
+    whole = [i for i, part in enumerate(is_part) if not part and not attraction[i]]
+    if whole:
+        for i, top in zip(whole, estimate_heights(work.iloc[whole], [mapped[i] for i in whole])):
+            tops[i] = top
+
+    draw_roofs = want_landmarks and roof_mode != "Flat"
+    usual = _local_roofs(work) if roof_mode == ROOF_MODES[0] else {}
+    cols = {k: [] for k in ("zb_m", "zt_m", "_landmark", "lm_qid", "lm_name",
+                            "roof_shape", "roof_frac", "roof_dir", "roof_across")}
+    for i, row in enumerate(rows):
+        bottom = mapped_bottom(row)
+        top = tops[i]
+        if top is None or top <= bottom:
+            top = bottom + (LEVEL_HEIGHT_M if is_part[i] else 6.0)
+        shape, frac = None, 0.0
+        if draw_roofs:
+            raw = roof_shape_of(_get(row, "roof:shape"))
+            if raw is not None:
+                shape = roofs.SHAPE_ALIASES.get(raw)
+            elif attraction[i]:
+                raw = shape = "pyramidal"        # a tapered marker reads as a monument
+            elif roof_mode == ROOF_MODES[0] and not is_part[i]:
+                kind = _kind(row, "building")
+                area = row.geometry.area
+                if kind in usual:
+                    shape = usual[kind] if area < 600 else None
+                elif kind in PITCHED_TYPES and area < (3000 if kind in ("church", "chapel") else 500):
+                    shape = "gabled"
+                raw = shape
+        if shape is not None:
+            frame = roofs.footprint_frame(row.geometry)
+            rise = _parse_metres(_get(row, "roof:height"))
+            if frame is None:
+                shape = None
+            else:
+                if not rise or rise <= 0:
+                    levels = _parse_float(_get(row, "roof:levels"))
+                    from_levels = _parse_metres(_get(row, "height")) is None and mapped[i] is not None
+                    rise = (levels * LEVEL_HEIGHT_M if levels and levels > 0
+                            else _default_rise_m(shape, raw, frame[3], top - bottom))
+                    if from_levels and not levels and not attraction[i]:
+                        top += rise              # building:levels stops at the eaves
+                frac = min(rise / (top - bottom), 1.0 if is_part[i] else 0.9)
+        cols["zb_m"].append(bottom)
+        cols["zt_m"].append(top)
+        cols["_landmark"].append(want_landmarks and is_landmark(row, top))
         cols["lm_qid"].append(wikidata_qid(_get(row, "wikidata")))
         cols["lm_name"].append(clean_name(_get(row, "name")))
         cols["roof_shape"].append(shape)
-        cols["roof_height_m"].append(rh)
-        cols["roof_dir"].append(_parse_float(_get(row, "roof:direction")))
-        cols["roof_frac"].append(_roof_frac(shape, rh, t))
+        cols["roof_frac"].append(frac)
+        cols["roof_dir"].append(_compass_degrees(_get(row, "roof:direction")))
+        cols["roof_across"].append(_kind(row, "roof:orientation") == "across")
     for k, v in cols.items():
         work[k] = v
+    work["_is_part"] = is_part
+    work["_mapped"] = [m is not None for m in mapped]
+    work["_attraction"] = attraction
     return work
 
 
-def _classify_buildings(buildings: gpd.GeoDataFrame, level: dict, seed: int):
-    """Split buildings into (bulk_gdf, detail_gdf).
+_COMPASS = ["n", "nne", "ne", "ene", "e", "ese", "se", "sse",
+            "s", "ssw", "sw", "wsw", "w", "wnw", "nw", "nnw"]
+
+
+def _compass_degrees(value) -> float | None:
+    """roof:direction as degrees, from '135' or 'SE'."""
+    text = str(_first(value)).strip().lower() if _truthy(value) or value == 0 else ""
+    if text in _COMPASS:
+        return _COMPASS.index(text) * 22.5
+    return _parse_float(text) if text else None
+
+
+def _group_parts(parts: gpd.GeoDataFrame, outlines: gpd.GeoDataFrame) -> list[tuple[object, list]]:
+    """Match each 3D part to the building it lies in: [(outline index | None, part indices)].
+
+    Parts inside no mapped building are grouped with the parts they touch.
+    """
+    p_geoms = shapely.make_valid(np.asarray(parts.geometry.values, dtype=object))
+    owner: dict[object, list] = defaultdict(list)
+    orphans = list(range(len(parts)))
+    if len(outlines):
+        o_geoms = shapely.make_valid(np.asarray(outlines.geometry.values, dtype=object))
+        pi, oi = shapely.STRtree(o_geoms).query(p_geoms, predicate="intersects")
+        overlap = shapely.area(shapely.intersection(p_geoms[pi], o_geoms[oi]))
+        best: dict[int, tuple[float, int]] = {}
+        for p, o, a in zip(pi.tolist(), oi.tolist(), overlap.tolist()):
+            if a > best.get(p, (0.0, -1))[0]:
+                best[p] = (a, o)
+        orphans = []
+        for p in range(len(parts)):
+            area, o = best.get(p, (0.0, -1))
+            if area >= 0.5 * p_geoms[p].area and area > 0:
+                owner[outlines.index[o]].append(parts.index[p])
+            else:
+                orphans.append(p)
+    groups = list(owner.items())
+    if orphans:
+        merged = _robust_union(p_geoms[orphans].tolist())
+        clusters = np.asarray(list(getattr(merged, "geoms", [merged])), dtype=object)
+        members = defaultdict(list)
+        inner = shapely.point_on_surface(p_geoms[orphans])
+        for k, c in zip(*shapely.STRtree(clusters).query(inner, predicate="intersects")):
+            members[int(c)].append(parts.index[orphans[int(k)]])
+        groups += [(None, m) for m in members.values()]
+    return groups
+
+
+def _classify_buildings(buildings: gpd.GeoDataFrame, level: dict, roof_mode: str):
+    """Split buildings into (bulk_gdf, detail_gdf, (n_buildings, n_with_mapped_height)).
 
     bulk_gdf   : ordinary footprints -> binned simple prisms (``height_m``).
     detail_gdf : landmarks + 3D parts -> kept individually, tagged with a landmark
-                 group key (``lm_key``), the group's real top height
-                 (``cluster_h_m``) and inherited identity/roof columns so a tower's
-                 wikidata id survives even when its outline is covered by parts.
+                 group key (``lm_key``) and the group's real top height
+                 (``cluster_h_m``), so a tower's setbacks keep their proportions.
+
+    A building with parts is drawn from its parts. Where they don't cover it
+    completely, the uncovered area is kept as a lower block instead of leaving
+    a hole in the city.
     """
-    work = _annotate(buildings, level, seed)
-    parts = work[work["_is_part"]]
-    outlines = work[work["_is_outline"]]
+    work = _annotate(buildings, level, roof_mode)
+    real = ~work["_is_part"] & ~work["_attraction"]
+    outlines, parts = work[~work["_is_part"]], work[work["_is_part"]]
+    has_height = set(work.index[work["_mapped"] & real])
 
-    if not level["use_parts"]:
-        bulk = outlines.copy()
-        bulk["height_m"] = bulk["zt_m"]
-        return bulk, work.iloc[0:0].copy()
-
-    cluster_h = work["zt_m"].astype(float).copy()
-    lm_key = pd.Series([None] * len(work), index=work.index, dtype=object)
-
-    # Each landmark outline is its own group.
+    work["cluster_h_m"] = work["zt_m"].astype(float)
+    work["lm_key"] = pd.Series([None] * len(work), index=work.index, dtype=object)
     for idx, row in outlines.iterrows():
         if row["_landmark"]:
-            lm_key[idx] = _landmark_key(row["lm_qid"], row["lm_name"], f"idx:{idx}")
+            work.at[idx, "lm_key"] = _landmark_key(row["lm_qid"], row["lm_name"], f"idx:{idx}")
 
-    # Cluster parts into connected structures; transfer identity from any
-    # overlapping landmark outline (covered or not) and record which outlines
-    # are covered (so they drop out of the bulk layer).
-    covered: set = set()
-    if not parts.empty:
-        try:
-            merged = unary_union(list(parts.geometry.values))
-            clusters = list(merged.geoms) if merged.geom_type == "MultiPolygon" else [merged]
-            cgdf = gpd.GeoDataFrame({"cid": range(len(clusters))}, geometry=clusters, crs=parts.crs)
-            pts = parts.copy()
-            pts.set_geometry(parts.geometry.representative_point(), inplace=True)
-            joined = gpd.sjoin(pts, cgdf, predicate="within", how="left")
-            cid_parts = defaultdict(list)
-            for pidx, crow in joined.iterrows():
-                cid_parts[crow["index_right"]].append(pidx)
-        except Exception:  # noqa: BLE001 - clustering failed: one big group
-            clusters = [None]
-            cid_parts = {0: list(parts.index)}
+    replaced: set = set()                        # outlines drawn from their parts
+    leftovers: list[dict] = []
+    for owner, members in (_group_parts(parts, outlines) if len(parts) else []):
+        host = work.loc[owner] if owner is not None else None
+        # A part without its own height reaches the top of its building.
+        if host is not None and host["_mapped"]:
+            for i in members:
+                if not work.at[i, "_mapped"] and host["zt_m"] > work.at[i, "zb_m"]:
+                    work.at[i, "zt_m"] = host["zt_m"]
+        elif host is not None and any(work.at[i, "_mapped"] for i in members):
+            has_height.add(owner)
+        tops = [float(work.at[i, "zt_m"]) for i in members]
+        h_real = max(tops + ([float(host["zt_m"])] if host is not None and host["_mapped"] else []))
+        key = host["lm_key"] if host is not None and host["_landmark"] else None
+        if host is not None and key is None and h_real >= LANDMARK_ANY_HEIGHT_M:
+            key = _landmark_key(host["lm_qid"], host["lm_name"], f"idx:{owner}")
+        for i in members:
+            work.at[i, "cluster_h_m"] = h_real
+            if key is not None:
+                work.at[i, "lm_key"] = key
+                work.at[i, "lm_qid"], work.at[i, "lm_name"] = host["lm_qid"], host["lm_name"]
+        if host is None or not level["use_parts"]:
+            continue
+        replaced.add(owner)
+        outline = shapely.make_valid(host.geometry)
+        covered = _robust_union([work.at[i, "geometry"] for i in members])
+        if outline.intersection(covered).area > 0.9 * outline.area:
+            continue
+        standing = [i for i in members if work.at[i, "zb_m"] < 1.0]
+        rest = outline
+        if standing:
+            rest = outline.difference(_robust_union([work.at[i, "geometry"] for i in standing]))
+        rest = _only_polygons(rest.buffer(-0.5, join_style=2).buffer(0.5, join_style=2))
+        if rest is None or rest.area < max(5.0, 0.03 * outline.area):
+            continue
+        host_top = float(host["zt_m"])
+        resting = [float(work.at[i, "zb_m"]) for i in members if work.at[i, "zb_m"] >= 1.0
+                   and work.at[i, "geometry"].intersection(rest).area > 1.0]
+        if resting:
+            height = min(resting + [host_top])       # raised parts sit on it
+        elif host["_mapped"] and max(tops) < 0.9 * host_top:
+            height = host_top                        # no part reaches the mapped height
+        else:
+            height = min(tops + [host_top])
+            if height > 30.0:                        # the unmapped podium of a tower
+                height = min(host_top * 0.4, 20.0)
+        leftovers.append({**host.to_dict(), "geometry": rest, "zb_m": 0.0, "zt_m": height,
+                          "cluster_h_m": h_real, "lm_key": key, "roof_shape": None,
+                          "roof_frac": 0.0, "_is_part": True})
 
-        for cid, pidxs in cid_parts.items():
-            try:
-                cl_geom = clusters[int(cid)]
-            except (TypeError, ValueError, IndexError):
-                cl_geom = unary_union([work.loc[i, "geometry"] for i in pidxs])
-            h_real = max(_as_float(work.loc[i, "zt_m"]) for i in pidxs)
+    stats = (int(real.sum()), len(has_height))
+    if not level["use_parts"]:
+        bulk = work[~work["_is_part"]].copy()
+        bulk["height_m"] = bulk["zt_m"]
+        return bulk, work.iloc[0:0].copy(), stats
 
-            cand = outlines[outlines.intersects(cl_geom)] if cl_geom is not None else outlines.iloc[0:0]
-            covered.update(cand.index.tolist())
-            lm_cand = cand[cand["_landmark"]]
-            chosen = lm_cand.iloc[0] if not lm_cand.empty else None
-            key = None
-            if chosen is not None:
-                key = _landmark_key(chosen["lm_qid"], chosen["lm_name"], f"cid:{cid}")
-                h_real = max(h_real, _as_float(chosen["zt_m"]))
-
-            for i in pidxs:
-                cluster_h[i] = h_real
-                if key is not None:
-                    lm_key[i] = key
-                    work.at[i, "lm_qid"] = chosen["lm_qid"]
-                    work.at[i, "lm_name"] = chosen["lm_name"]
-                    work.at[i, "roof_shape"] = chosen["roof_shape"]
-                    work.at[i, "roof_height_m"] = chosen["roof_height_m"]
-                    work.at[i, "roof_dir"] = chosen["roof_dir"]
-                    work.at[i, "roof_frac"] = chosen["roof_frac"]
-
-    work["cluster_h_m"] = cluster_h
-    work["lm_key"] = lm_key
-
-    # Re-derive the layers from `work` *after* the new columns exist, so detail
-    # rows carry lm_key / cluster_h_m / inherited identity.
-    covered_mask = work.index.isin(covered)
-    detail_mask = work["_is_part"] | (work["_is_outline"] & work["_landmark"] & ~covered_mask)
-    bulk_mask = work["_is_outline"] & ~work["_landmark"] & ~covered_mask
-
-    detail = gpd.GeoDataFrame(work[detail_mask].copy(), geometry="geometry", crs=buildings.crs)
-    bulk = work[bulk_mask].copy()
+    drawn = ~work.index.isin(replaced)
+    detail = work[work["_is_part"] | (work["_landmark"] & drawn)]
+    bulk = work[~work["_is_part"] & ~work["_landmark"] & drawn].copy()
+    if leftovers:
+        detail = pd.concat([detail, pd.DataFrame(leftovers)], ignore_index=True)
+    detail = gpd.GeoDataFrame(detail.copy(), geometry="geometry", crs=buildings.crs)
     bulk["height_m"] = bulk["zt_m"]
-    return bulk, detail
+    return bulk, detail, stats
 
 
 def _prepare_attractions(gdf: gpd.GeoDataFrame, buildings: gpd.GeoDataFrame):
@@ -665,11 +988,18 @@ def _prepare_attractions(gdf: gpd.GeoDataFrame, buildings: gpd.GeoDataFrame):
             keep.append(False)
             continue
         gt = g.geom_type
+        if monument_kind(row) is None or _is_buried(row):
+            geoms.append(None)                  # plaques, murals, viewpoints: nothing to print
+            keep.append(False)
+            continue
         if gt in ("Point", "MultiPoint"):
-            poly = g.buffer(MONUMENT_POINT_RADIUS_M)
+            poly = g.buffer(monument_size(row)[1])
         elif gt in ("Polygon", "MultiPolygon"):
             poly = g.buffer(0)
-            if poly.is_empty or poly.area > MONUMENT_MAX_AREA_M2:
+            # Without a height, a large area is a square or a park, not a monument.
+            limit = (MONUMENT_MAX_AREA_M2 if _get_height(row) or _kind(row, "man_made")
+                     or _kind(row, "historic") == "monument" else 400.0)
+            if poly.is_empty or poly.area > limit:
                 geoms.append(None)
                 keep.append(False)
                 continue
@@ -718,7 +1048,7 @@ def prepare_tiles(
     include_parks: bool = True,
     road_detail: str = DEFAULT_ROAD_DETAIL,
     min_feature_mm: float = DEFAULT_MIN_FEATURE_MM,
-    seed: int = 42,
+    roof_mode: str = DEFAULT_ROOF_MODE,
 ) -> list[TileGeom]:
     """Turn fetched OSM layers into a list of millimetre-space ``TileGeom`` tiles.
 
@@ -731,6 +1061,7 @@ def prepare_tiles(
     # --- Buildings (+ standalone attractions): classify, recentre, simplify ----
     buildings = map_data.buildings
     buildings = buildings[buildings.geometry.geom_type.isin(["Polygon", "MultiPolygon"])].copy()
+    buildings = buildings[[not _is_buried(row) for _, row in buildings.iterrows()]]
     attractions = _prepare_attractions(getattr(map_data, "attractions", None), buildings)
     # Merge with a fresh unique index (ignore_index) and drop duplicate column
     # labels — real OSM data can repeat both, which otherwise makes scalar lookups
@@ -741,14 +1072,17 @@ def prepare_tiles(
         buildings = buildings.loc[:, ~buildings.columns.duplicated()]
         buildings = gpd.GeoDataFrame(buildings, geometry="geometry", crs=map_data.utm_crs)
     bulk = detail = None
+    stats = (0, 0)
     if not buildings.empty:
-        bulk, detail = _classify_buildings(buildings, level, seed)
+        bulk, detail, stats = _classify_buildings(buildings, level, roof_mode)
         for gdf, tol in ((bulk, level["simplify_bulk"]), (detail, level["simplify_detail"])):
             if gdf is not None and not gdf.empty:
                 geom = gdf.geometry.buffer(0).translate(xoff=-cx, yoff=-cy)
                 if tol and tol > 0:
                     geom = geom.simplify(tol, preserve_topology=True)
                 gdf.set_geometry(geom, inplace=True)
+                # Kept whole through the crop, so roofs line up across tile seams.
+                gdf["_whole"] = list(gdf.geometry)
 
     # --- Land features: buffer to polygons, recentre (metres) -----------------
     water_geom = _buffer_layer(map_data.water, _water_width, WATERWAY_WIDTH_DEFAULT_M) if include_water else None
@@ -758,6 +1092,23 @@ def prepare_tiles(
     else:
         roads_geom, bridge_lines = None, []
     parks_geom = _buffer_layer(map_data.parks, lambda r: None, 0.0) if include_parks else None
+    if include_water:
+        sea = sea_polygon(map_data)
+        if sea is not None:
+            water_geom = sea if water_geom is None else unary_union([water_geom, sea])
+    if water_geom is not None:
+        # Anything standing in the water keeps solid ground under it.
+        solid = [g for g in (pier_polygon(map_data), roads_geom) if g is not None]
+        geoms = np.asarray(buildings.geometry.values, dtype=object)
+        solid += list(geoms[shapely.STRtree(geoms).query(water_geom, predicate="intersects")]) if len(geoms) else []
+        if solid:
+            water_geom = _only_polygons(shapely.make_valid(water_geom).difference(_robust_union(solid)))
+    if parks_geom is not None:
+        # Park pads are taller than roads: cut roads, paths and ponds out of them.
+        for other in (roads_geom, water_geom):
+            if other is not None and parks_geom is not None:
+                parks_geom = _only_polygons(
+                    shapely.make_valid(parks_geom).difference(shapely.make_valid(other)))
     water_geom = shp_translate(water_geom, -cx, -cy) if water_geom is not None else None
     roads_geom = shp_translate(roads_geom, -cx, -cy) if roads_geom is not None else None
     parks_geom = shp_translate(parks_geom, -cx, -cy) if parks_geom is not None else None
@@ -780,8 +1131,16 @@ def prepare_tiles(
 
     overall = max(0.0, overall_exaggeration)
     detail_mult = z_mult * max(0.0, landmark_emphasis)
+    # Heights are eased only as much as the tallest building in the frame needs.
+    crop = box(-half_w_m, -half_h_m, half_w_m, half_h_m)
+    tallest = 0.0
+    for gdf, column, mult in ((bulk, "height_m", z_mult), (detail, "cluster_h_m", detail_mult)):
+        if gdf is not None and not gdf.empty:
+            inside = gdf[column][gdf.intersects(crop)]
+            tallest = max(tallest, float(inside.max()) * mult * scale if len(inside) else 0.0)
+    curve = height_curve(tallest, max_height_mm)
     if detail is not None and not detail.empty:
-        detail = _assign_detail_heights(detail, detail_mult, scale, max_height_mm, overall)
+        detail = _assign_detail_heights(detail, detail_mult, scale, curve, overall)
 
     # With terrain, buildings are draped onto the surface individually, so we must
     # not union footprints into shared height bins (each needs its own ground).
@@ -802,6 +1161,7 @@ def prepare_tiles(
             tile = TileGeom(
                 name=name,
                 size_w_mm=tile_w_mm, size_h_mm=tile_h_mm, base_mm=preset["base_mm"],
+                buildings_total=stats[0], heights_mapped=stats[1],
                 water=_open_min_feature(_to_tile_mm(_crop(water_geom, tile_box), tcx, tcy, scale), min_feature_mm),
                 roads=_open_min_feature(_to_tile_mm(_crop(roads_geom, tile_box), tcx, tcy, scale), min_feature_mm),
                 parks=_open_min_feature(_to_tile_mm(_crop(parks_geom, tile_box), tcx, tcy, scale), min_feature_mm),
@@ -819,15 +1179,19 @@ def prepare_tiles(
             if bulk is not None and not bulk.empty:
                 in_tile = gpd.clip(bulk, tile_box)
                 in_tile = in_tile[in_tile.geometry.geom_type.isin(["Polygon", "MultiPolygon"])]
-                tile.building_bins = _bin_buildings(
-                    in_tile, tcx, tcy, scale, z_mult, max_height_mm, overall,
+                tile.building_bins, roofed = _bin_buildings(
+                    in_tile, tcx, tcy, scale, z_mult, curve, overall,
                     min_feature_mm, union=not use_terrain)
+                tile.detail_buildings = [piece for piece, _ in roofed]
+                tile.detail_roofs = [roof for _, roof in roofed]
 
             if detail is not None and not detail.empty:
                 in_tile = gpd.clip(detail, tile_box)
                 in_tile = in_tile[in_tile.geometry.geom_type.isin(["Polygon", "MultiPolygon"])]
-                generic, records = _build_tile_detail(in_tile, tcx, tcy, scale, min_feature_mm)
-                tile.detail_buildings = generic
+                generic, generic_roofs, records = _build_tile_detail(
+                    in_tile, tcx, tcy, scale, min_feature_mm)
+                tile.detail_buildings += generic
+                tile.detail_roofs += generic_roofs
                 tile.landmarks = records
 
             tile.grounded_count = _ground_floating_parts(tile)
@@ -919,25 +1283,45 @@ def _ground_floating_parts(tile: TileGeom, tol: float = SUPPORT_TOL_MM) -> int:
     return extended
 
 
-def _bin_buildings(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, z_mult, max_height_mm,
+def _roof_spec(row, height_mm: float, tcx, tcy, scale) -> RoofSpec | None:
+    """The roof for one row, or None when flat or too low to see in a print."""
+    shape, frac = row.get("roof_shape"), _as_float(row.get("roof_frac"))
+    if not _truthy(shape) or frac * height_mm < MIN_ROOF_MM:
+        return None
+    whole = _to_tile_mm(row.get("_whole"), tcx, tcy, scale)
+    if whole is not None and whole.geom_type == "MultiPolygon" and len(whole.geoms) == 1:
+        whole = whole.geoms[0]
+    if whole is None or whole.geom_type != "Polygon":
+        return None
+    direction = row.get("roof_dir")
+    return RoofSpec(shape=str(shape), rise_mm=frac * height_mm, whole=whole,
+                    direction=None if direction is None or pd.isna(direction) else float(direction),
+                    across=bool(row.get("roof_across")))
+
+
+def _bin_buildings(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, z_mult, curve,
                    overall=1.0, min_feature_mm=DEFAULT_MIN_FEATURE_MM, union=True):
-    """Bulk buildings as (height_mm, geometry).
+    """Bulk buildings as ([(height_mm, geometry)], [((0, top_mm, geometry), RoofSpec)]).
 
     ``union=True`` merges overlapping footprints per height bin (flat base, kills
     internal faces). ``union=False`` keeps each building separate — required for
     terrain, where every building is draped onto its own ground elevation.
+    Buildings with a visible roof are always kept separate (second list).
     Footprints thinner than ``min_feature_mm`` are dropped as unprintable.
     """
-    if in_tile.empty:
-        return []
-    entries = []
+    entries, roofed = [], []
     bins: dict[float, list] = {}
     for _, row in in_tile.iterrows():
         geom = _to_tile_mm(row.geometry, tcx, tcy, scale)
         if geom is None:
             continue
-        height_mm = overall * _soft_cap(_as_float(row.get("height_m")) * z_mult * scale, max_height_mm)
-        height_mm = max(MIN_BUILDING_MM, height_mm)
+        height_mm = max(MIN_BUILDING_MM, overall * curve(_as_float(row.get("height_m")) * z_mult * scale))
+        roof = _roof_spec(row, height_mm, tcx, tcy, scale)
+        if roof is not None:
+            geom = _open_min_feature(geom, min_feature_mm)
+            if geom is not None:
+                roofed.append(((0.0, height_mm, geom), roof))
+            continue
         key = max(MIN_BUILDING_MM, round(round(height_mm / HEIGHT_BIN_MM) * HEIGHT_BIN_MM, 3))
         if union:
             bins.setdefault(key, []).append(geom)
@@ -945,30 +1329,26 @@ def _bin_buildings(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, z_mult, max_heigh
             geom = _open_min_feature(geom, min_feature_mm)
             if geom is not None:
                 entries.append((key, geom))
-    if not union:
-        return entries
-    out = []
     for height_mm, geoms in sorted(bins.items()):
         merged = _open_min_feature(_only_polygons(unary_union(geoms)), min_feature_mm)
         if merged is not None and not merged.is_empty:
-            out.append((height_mm, merged))
-    return out
+            entries.append((height_mm, merged))
+    return entries, roofed
 
 
-def _assign_detail_heights(detail: gpd.GeoDataFrame, mult: float, scale: float, cap: float, overall: float = 1.0):
+def _assign_detail_heights(detail: gpd.GeoDataFrame, mult: float, scale: float, curve, overall: float = 1.0):
     """Add printed ``pz_b`` / ``pz_t`` (mm) columns to landmark/part features.
 
-    A landmark's overall top is soft-capped to the printable ceiling, but each of
-    its 3D parts is then scaled *proportionally to that landmark's own real height*
-    (``cluster_h_m``). That keeps the tapered silhouette (setbacks, spire) intact
-    instead of letting ``tanh`` saturation flatten every upper part to one level.
+    A landmark's overall top follows the map's height curve, but each of its 3D
+    parts is then scaled *proportionally to that landmark's own real height*
+    (``cluster_h_m``), so its silhouette (setbacks, spire) keeps its shape.
     """
     detail = detail.copy()
     pz_b = pd.Series(0.0, index=detail.index)
     pz_t = pd.Series(0.0, index=detail.index)
     for idx, row in detail.iterrows():
         h_real = _as_float(row.get("cluster_h_m")) or _as_float(row.get("zt_m")) or 1.0
-        target = overall * _soft_cap(h_real * mult * scale, cap)
+        target = overall * curve(h_real * mult * scale)
         pz_t[idx] = target * (_as_float(row.get("zt_m")) / h_real)
         pz_b[idx] = target * (max(0.0, _as_float(row.get("zb_m"))) / h_real)
     detail["pz_b"] = pz_b
@@ -976,48 +1356,63 @@ def _assign_detail_heights(detail: gpd.GeoDataFrame, mult: float, scale: float, 
     return detail
 
 
+def _printable_spire(geom):
+    """Widen a spire or mast that is too thin for a nozzle to lay down."""
+    if geom is None or geom.is_empty or geom.geom_type != "Polygon" or geom.area > 9 * MIN_SPIRE_MM ** 2:
+        return geom
+    frame = roofs.footprint_frame(geom)
+    if frame is None:
+        return geom
+    long_side, short_side = 2 * frame[2], 2 * frame[3]
+    if short_side >= MIN_SPIRE_MM or long_side > 3 * MIN_SPIRE_MM:
+        return geom
+    return geom.buffer((MIN_SPIRE_MM - short_side) / 2, join_style=2)
+
+
 def _build_tile_detail(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, min_feature_mm=DEFAULT_MIN_FEATURE_MM):
     """Split cropped detail rows into generic part-pieces and landmark records.
 
-    Returns (generic_pieces, landmark_records) where generic_pieces is a list of
+    Returns (generic_pieces, generic_roofs, landmark_records) where generic_pieces is a list of
     ``(z_bottom_mm, z_top_mm, geom)`` and landmark_records is a list of
     ``LandmarkRecord`` (walls + optional procedural roof, ready for model injection).
     """
     if in_tile.empty:
-        return [], []
+        return [], [], []
 
+    generic_roofs: list = []
     generic: list[tuple[float, float, object]] = []
     groups: dict[str, dict] = {}
     for _, row in in_tile.iterrows():
-        geom = _open_min_feature(_to_tile_mm(row.geometry, tcx, tcy, scale), min_feature_mm)
+        geom = _open_min_feature(_printable_spire(_to_tile_mm(row.geometry, tcx, tcy, scale)),
+                                 min_feature_mm)
         if geom is None:
             continue
         zb = max(0.0, _as_float(row.get("pz_b")))
         zt = _as_float(row.get("pz_t"))
         if zt - zb < MIN_PART_MM:
             zt = zb + MIN_PART_MM
+        roof = _roof_spec(row, zt - zb, tcx, tcy, scale)
+        if roof is not None:
+            roof.whole = _printable_spire(roof.whole)
 
         key = row.get("lm_key")
         if key is None or (isinstance(key, float) and pd.isna(key)):
             generic.append((zb, zt, geom))
+            generic_roofs.append(roof)
             continue
 
         g = groups.get(key)
         if g is None:
             qid = row.get("lm_qid")
             name = row.get("lm_name")
-            shape = row.get("roof_shape")
-            g = {"geoms": [], "pieces": [], "zt_max": 0.0, "n": 0,
+            g = {"geoms": [], "pieces": [], "roofs": [], "zt_max": 0.0,
                  "qid": str(qid) if _truthy(qid) else None,
-                 "name": str(name) if _truthy(name) else None,
-                 "roof_shape": str(shape) if _truthy(shape) else None,
-                 "roof_frac": _as_float(row.get("roof_frac")),
-                 "roof_dir": row.get("roof_dir")}
+                 "name": str(name) if _truthy(name) else None}
             groups[key] = g
         g["geoms"].append(geom)
         g["pieces"].append((zb, zt, geom))
+        g["roofs"].append(roof)
         g["zt_max"] = max(g["zt_max"], zt)
-        g["n"] += 1
 
     records: list[LandmarkRecord] = []
     for key, g in groups.items():
@@ -1028,28 +1423,11 @@ def _build_tile_detail(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, min_feature_m
         centroid = footprint.centroid
         height = g["zt_max"]
 
-        wall_pieces = g["pieces"]
-        roof_shape = None
-        roof_base = roof_h = 0.0
-        roof_dir = g["roof_dir"]
-        # Procedural roof only for single-footprint landmarks (e.g. a domed
-        # cathedral) — towers built from stacked parts model their own top.
-        frac = g["roof_frac"]
-        if g["n"] == 1 and g["roof_shape"] and frac > 0:
-            zb0, zt0, geom0 = g["pieces"][0]
-            wall_top = zb0 + (zt0 - zb0) * (1.0 - frac)
-            wall_pieces = [(zb0, wall_top, geom0)]
-            roof_shape = g["roof_shape"]
-            roof_base = wall_top
-            roof_h = zt0 - wall_top
-
         records.append(LandmarkRecord(
             key=str(key), name=g["name"], qid=g["qid"],
             centroid_mm=(float(centroid.x), float(centroid.y)),
             target_height_mm=float(height),
             max_footprint_mm=float(max(maxx - minx, maxy - miny)),
-            footprint_mm=footprint, wall_pieces=wall_pieces,
-            roof_shape=roof_shape, roof_base_mm=float(roof_base),
-            roof_height_mm=float(roof_h), roof_direction=roof_dir,
+            footprint_mm=footprint, wall_pieces=g["pieces"], piece_roofs=g["roofs"],
         ))
-    return generic, records
+    return generic, generic_roofs, records

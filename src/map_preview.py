@@ -10,7 +10,13 @@ from __future__ import annotations
 import numpy as np
 import shapely
 
-from src.geometry_processor import ROAD_CLASS_RANK, ROAD_WIDTH_M, project_center
+from src.geometry_processor import (
+    ROAD_CLASS_RANK,
+    ROAD_WIDTH_M,
+    pier_polygon,
+    project_center,
+    sea_polygon,
+)
 
 VIEW = 1000.0                      # SVG units across the fetched square
 COLORS = {"park": "#2f5746", "water": "#2c5f8a", "road": "#5b6875",
@@ -58,6 +64,11 @@ def build_layers(md) -> str:
         if kind == "water":
             out.append(f'<path d="{_path(g, to_view, closed=False)}" fill="none" '
                        f'stroke="{COLORS[kind]}" stroke-width="{max(8 / unit, 1.5):.1f}"/>')
+    sea, piers = sea_polygon(md), pier_polygon(md)
+    for geom, colour in ((sea, COLORS["water"]), (piers, COLORS["road"])):
+        if geom is not None:
+            d = _path(np.array([geom], dtype=object), to_view, closed=True)
+            out.append(f'<path d="{d}" fill="{colour}" fill-rule="evenodd"/>')
     if md.roads is not None and not md.roads.empty and "highway" in md.roads:
         cls = md.roads["highway"].map(lambda v: v[0] if isinstance(v, list) else v)
         for name in sorted(set(cls.dropna()), key=lambda k: ROAD_CLASS_RANK.get(k, 0)):
