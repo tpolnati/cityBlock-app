@@ -27,7 +27,7 @@ import manifold3d
 import numpy as np
 import trimesh
 
-from src import landmark_models, roofs
+from src import float_guard, landmark_models, roofs
 from src.geometry_processor import LandmarkRecord, TileGeom
 from src.terrain import TileTerrain
 
@@ -35,6 +35,12 @@ from src.terrain import TileTerrain
 CARVE_MAX_MM = 1.2
 # How far (mm) buildings/parks sink into the base top to guarantee a solid weld.
 EMBED_MM = 0.2
+# Hair-thin steps left by the weld are collapsed: two surfaces a rounding error
+# apart would otherwise share edges, which slicers report as non-manifold.
+SLIVER_MM = 0.002
+# Half-size and corners of the bead that fuses solids touching along a bare edge.
+BEAD_MM = 0.025
+BEAD_CORNERS = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=float)
 # Thin raised park layer thickness (mm).
 PARK_MAX_MM = 0.2
 # Raised-road ribbon thickness (mm).
@@ -70,6 +76,8 @@ class TileMesh:
     mesh: trimesh.Trimesh
     # Human-readable note per landmark that got a detailed downloaded model.
     model_sources: list[str] = field(default_factory=list)
+    anchored: int = 0                       # floating spots given a column
+    floating: int = 0                       # floating spots that couldn't be fixed
 
     @property
     def triangles(self) -> int:
@@ -314,10 +322,11 @@ def _drape_layer(geom, sampler, z_offset: float, thickness: float,
 def _bridge_column(p, ang, gs, deck_bottom, along, cross):
     """A vertical box from local ground up into the deck (pier / abutment / post)."""
     top = deck_bottom + EMBED_MM
-    bottom = gs - EMBED_MM
-    h = top - bottom
-    if h <= 0.3:
+    if top - gs <= 0.1:
         return None
+    # Footing: deep enough to stand on the bed of any water carved into the base.
+    bottom = gs - CARVE_MAX_MM - EMBED_MM
+    h = top - bottom
     col = trimesh.creation.box(extents=[along, cross, h])
     col.apply_transform(trimesh.transformations.rotation_matrix(ang, [0, 0, 1]))
     col.apply_translation([p.x, p.y, bottom + h / 2.0])
@@ -398,13 +407,14 @@ def _deck_and_supports(line_mm, width_mm, ground_fn, add_supports, deck_bottom, 
     if deck is not None:
         meshes.append(deck)
 
-    inset = BRIDGE_PIER_SIZE_MM / 2.0
+    # A hair inside the deck outline, so the solids overlap instead of sharing an edge.
+    inset = BRIDGE_PIER_SIZE_MM / 2.0 + 0.02
     usable = max(0.0, length - 2.0 * inset)
     n = max(1, int(round(usable / BRIDGE_PIER_SPACING_MM)))
     pier_ds = [inset + usable * k / n for k in range(n + 1)]
     for k, d in enumerate(pier_ds):
         p = line_mm.interpolate(d)
-        cross = width_mm if (k == 0 or k == n) else BRIDGE_PIER_SIZE_MM
+        cross = width_mm - 0.04 if (k == 0 or k == n) else BRIDGE_PIER_SIZE_MM
         col = _bridge_column(p, ang, ground_fn(p.x, p.y), deck_bottom, BRIDGE_PIER_SIZE_MM, cross)
         if col is not None:
             meshes.append(col)
@@ -437,7 +447,7 @@ def _suspension_superstructure(line_mm, width_mm, ground_fn, deck_top, ang, min_
     for f in (f1, f2):
         p = line_mm.interpolate(length * f)
         gs = ground_fn(p.x, p.y)
-        col = _bridge_column(p, ang, gs, tower_top, BRIDGE_TOWER_SIZE_MM, width_mm)
+        col = _bridge_column(p, ang, gs, tower_top, BRIDGE_TOWER_SIZE_MM, width_mm - 0.04)
         if col is not None:
             meshes.append(col)
 
@@ -589,7 +599,7 @@ def _build_piece(piece, roof, ground: float, clip) -> list[trimesh.Trimesh]:
 
 
 def build_tile(tile: TileGeom, *, carve_water: bool = True, engrave_roads: bool = False,
-               add_supports: bool = True, min_feature_mm: float = 0.1, weld: bool = False,
+               add_supports: bool = True, min_feature_mm: float = 0.1,
                fetch_models: bool = False, sketchfab_token: str | None = None) -> TileMesh:
     """Assemble a single printable tile mesh from its prepared geometry."""
     base_t = tile.base_mm
@@ -677,64 +687,99 @@ def build_tile(tile: TileGeom, *, carve_water: bool = True, engrave_roads: bool 
         if source:
             sources.append(source)
 
-    # --- Combine --------------------------------------------------------------
-    if weld and len(parts) > 1:
-        try:
-            mesh = trimesh.boolean.union(parts)
-            if mesh is None or mesh.is_empty:
-                mesh = trimesh.util.concatenate(parts)
-            else:
-                mesh = _drop_slivers(mesh)
-        except Exception:                # noqa: BLE001
-            mesh = trimesh.util.concatenate(parts)
-    else:
-        mesh = trimesh.util.concatenate(parts)
-
+    # --- Combine into one solid, then make sure nothing starts in mid-air ------
+    mesh, fixed, left = _combine(parts, clip)
     _finalize(mesh)
-    return TileMesh(name=tile.name, mesh=mesh, model_sources=sources)
+    return TileMesh(name=tile.name, mesh=mesh, model_sources=sources,
+                    anchored=fixed, floating=left)
 
 
-def _drop_slivers(mesh: trimesh.Trimesh, tolerance_mm: float = 0.002) -> trimesh.Trimesh:
-    """Collapse hair-thin steps (far below printer resolution) left by the weld.
+def _combine(parts: list[trimesh.Trimesh], clip: tuple[float, float]) -> tuple[trimesh.Trimesh, int, int]:
+    """Weld every part and anchor floating regions -> (mesh, n_anchored, n_left).
 
-    Two surfaces a rounding error apart otherwise end up sharing edges, which
-    slicers report as a non-manifold model.
+    Parts that aren't closed (some downloaded models) can't be welded; they are
+    kept as they are, but still checked for floating regions.
     """
-    solid = manifold3d.Manifold(manifold3d.Mesh64(
-        np.ascontiguousarray(mesh.vertices, dtype=np.float64),
-        np.ascontiguousarray(mesh.faces, dtype=np.uint64)))
-    if solid.status() != manifold3d.Error.NoError:
-        return mesh
-    out = solid.simplify(tolerance_mm).to_mesh64()
-    if len(out.tri_verts) == 0:
-        return mesh
-    return trimesh.Trimesh(np.asarray(out.vert_properties)[:, :3], np.asarray(out.tri_verts), process=False)
+    solids, loose = [], []
+    for part in parts:
+        solid = float_guard.to_manifold(part)
+        if solid is not None:
+            solids.append(solid)
+            continue
+        for body in part.split(only_watertight=False):
+            solid = float_guard.to_manifold(body)
+            if solid is not None:
+                solids.append(solid)
+            else:
+                loose.append(body)
+    if not solids:
+        return trimesh.util.concatenate(parts), 0, 0
+    whole = manifold3d.Manifold.batch_boolean(solids, manifold3d.OpType.Add)
+    whole = _trim(whole, clip)                   # bridges can poke past the tile edge
+    whole, fixed, left = float_guard.anchor(whole, loose, _prism_arrays, floor_z=EMBED_MM)
+    whole = _trim(whole, clip)
+    mesh = _exportable(whole, clip)
+    return (trimesh.util.concatenate([mesh, *loose]) if loose else mesh), fixed, left
+
+
+def _exportable(solid, clip: tuple[float, float]) -> trimesh.Trimesh:
+    """The solid as a mesh that is still closed after STL's rounding.
+
+    STL keeps about seven digits, which can fold hair-thin triangles and make
+    separate edges coincide, so the rounding is done here and checked here.
+    Where solids only touch along a bare edge (two buildings meeting at a
+    corner), a 0.05 mm bead fuses them.
+    """
+    mesh = None
+    for _ in range(6):
+        solid = solid.simplify(SLIVER_MM)
+        raw = float_guard.to_trimesh(solid)
+        verts, index = np.unique(np.round(raw.vertices, 4), axis=0, return_inverse=True)
+        faces = index.reshape(-1)[raw.faces]
+        faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 2] != faces[:, 0])]
+        mesh = trimesh.Trimesh(verts, faces, process=False)
+        if mesh.is_volume:
+            break
+        edges, count = np.unique(np.sort(mesh.edges, axis=1), axis=0, return_counts=True)
+        bare = verts[edges[count != 2]]
+        if len(bare) == 0:
+            break
+        beads = [manifold3d.Manifold.hull_points(
+            (ends[:, None, :] + BEAD_MM * BEAD_CORNERS[None]).reshape(-1, 3)) for ends in bare]
+        solid = _trim(manifold3d.Manifold.batch_boolean([solid, *beads], manifold3d.OpType.Add), clip)
+    return mesh
+
+
+def _trim(solid, clip: tuple[float, float]):
+    """Cut a solid to the tile outline (half sizes in X and Y)."""
+    x0, y0, _, x1, y1, _ = solid.bounding_box()
+    for normal, reach, half in (((1, 0, 0), -x0, clip[0]), ((-1, 0, 0), x1, clip[0]),
+                                ((0, 1, 0), -y0, clip[1]), ((0, -1, 0), y1, clip[1])):
+        if reach > half:
+            solid = solid.trim_by_plane(normal, -float(half))
+    return solid
 
 
 def _finalize(mesh: trimesh.Trimesh) -> None:
-    """Clean up + guarantee the mesh is centred in XY and flush at Z=0."""
-    mesh.merge_vertices()
-    # trimesh 4.x: filter faces via boolean/index masks rather than removed helpers.
-    mesh.update_faces(mesh.nondegenerate_faces())
-    mesh.update_faces(mesh.unique_faces())
-    mesh.fix_normals()
+    """Guarantee the mesh is centred in XY and flush at Z=0."""
     # Centre X/Y on the origin; drop the bottom to exactly Z=0.
     minx, miny, minz = mesh.bounds[0]
     maxx, maxy, _ = mesh.bounds[1]
     cx = (minx + maxx) / 2.0
     cy = (miny + maxy) / 2.0
-    mesh.apply_translation([-cx, -cy, -minz])
+    if max(abs(cx), abs(cy), abs(minz)) > 1e-3:
+        mesh.apply_translation([-cx, -cy, -minz])
 
 
 def build_all(tiles: list[TileGeom], *, carve_water: bool = True, engrave_roads: bool = False,
-              add_supports: bool = True, min_feature_mm: float = 0.1, weld: bool = False,
+              add_supports: bool = True, min_feature_mm: float = 0.1,
               fetch_models: bool = False, sketchfab_token: str | None = None) -> list[TileMesh]:
     """Build every tile in a preset (1 tile normally, 4 for the Tier-3 mega map)."""
     if fetch_models:
         _prefetch_models(tiles, sketchfab_token)
     return [
         build_tile(t, carve_water=carve_water, engrave_roads=engrave_roads,
-                   add_supports=add_supports, min_feature_mm=min_feature_mm, weld=weld,
+                   add_supports=add_supports, min_feature_mm=min_feature_mm,
                    fetch_models=fetch_models, sketchfab_token=sketchfab_token)
         for t in tiles
     ]

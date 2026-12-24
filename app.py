@@ -291,11 +291,6 @@ def _settings_panel(product: str) -> None:
             help="Anything thinner is removed as unprintable. Match your nozzle, "
                  "for example 0.4 for a 0.4 mm nozzle.",
         )
-        s["weld"] = st.toggle(
-            "Weld into one solid", False,
-            help="Merges every part into a single watertight solid. A little slower. "
-                 "When off, parts overlap and the slicer joins them.",
-        )
 
     s["frame"] = None
     if preset["tiles"] == (1, 1) and frames.fits_tile(*preset["tile_size_mm"]):
@@ -362,7 +357,7 @@ def _generate(md, s: dict) -> dict:
                       if s["fetch_models"] else "Building the 3D model…")
         meshes = eng.mesh_generator.build_all(
             tiles, carve_water=s["carve_water"], engrave_roads=s["engrave_roads"],
-            add_supports=s["supports"], min_feature_mm=s["min_feature"], weld=s["weld"],
+            add_supports=s["supports"], min_feature_mm=s["min_feature"],
             fetch_models=s["fetch_models"], sketchfab_token=s["sketchfab_token"],
         )
 
@@ -401,7 +396,8 @@ def _generate(md, s: dict) -> dict:
         "heights": (tiles[0].heights_mapped, tiles[0].buildings_total),
         "scale": (tiles[0].vertical_x, 1000 / tiles[0].mm_per_m, tiles[0].tallest_m, tiles[0].tallest_name),
         "roofs": sum(t.roof_count for t in tiles),
-        "grounded": sum(t.grounded_count for t in tiles),
+        "grounded": sum(t.grounded_count for t in tiles) + sum(m.anchored for m in meshes),
+        "floating": sum(m.floating for m in meshes),
         "triangles": sum(m.triangles for m in meshes),
         "has_frame": bool(frame),
     }
@@ -448,6 +444,9 @@ def _show_model(result: dict) -> None:
     if result["grounded"]:
         facts.append(("floating parts anchored to the base", result["grounded"]))
     _facts(facts)
+    if result["floating"]:
+        st.warning(f"{result['floating']} small spots still have nothing under them. "
+                   "Turn on supports in your slicer for this one.")
     got, ratio, tallest_m, name = result["scale"]
     if tallest_m:
         tallest = f"{name or 'an unnamed building'}, {tallest_m:.0f} m"
@@ -474,7 +473,7 @@ def _downloads(result: dict) -> None:
             with col.container(border=True):
                 w, h, t = f["dims"]
                 extra = f"  \nAbout {f['grams'] * 0.55:.0f} g PLA at 20% infill" if "grams" in f else ""
-                solid = "Watertight" if f["watertight"] else "Overlapping solids, joined by the slicer"
+                solid = "Watertight" if f["watertight"] else "Not fully closed; the slicer will repair it"
                 st.markdown(f"**{f['name']}**  \n{w:.1f} × {h:.1f} × {t:.1f} mm  \n{solid}{extra}")
                 st.download_button(
                     "Download STL", f["bytes"], f["filename"], "model/stl", key=f"dl_{i}",

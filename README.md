@@ -270,6 +270,7 @@ src/
   roofs.py                   walls + roof as one solid, cut to the real footprint
   mesh_generator.py          trimesh: base/terrain solid, extrusion, carving, draping,
                              model injection, weld, centering, STL export
+  float_guard.py             final check: gives every floating region a base
   frame_generator.py         modular desk frame kit: name-plate base + plug-in light arm
   map_preview.py             2D map preview as SVG, with the product's crop outlined
   viewer.py / viewer.html    in-browser WebGL 3D preview
@@ -296,10 +297,12 @@ detail, height or model options recomputes the mesh only — never the OSM data.
 
 - **Orientation:** print flat, as exported — the bottom is flush at `Z = 0` and
   the model is centered at `X = 0, Y = 0`.
-- **Watertight / manifold:** by default tiles are assembled by fast
-  concatenation with buildings embedded `0.2 mm` into the base (slicer-safe).
-  Enable **"Weld into one solid"** for a true boolean union if your slicer
-  is strict — it's slower but yields a single closed solid.
+- **Watertight / manifold:** every tile is welded into one closed solid, checked
+  after the rounding that the STL format applies. A downloaded landmark model
+  that isn't closed is the one exception: it is kept as its own body.
+- **Nothing floats:** before export the finished solid is checked slice by slice
+  (`src/float_guard.py`), as a slicer does. Anything that starts in mid-air gets
+  a column down to what is below it, so slicers don't warn about floating regions.
 - **Carved features:** water and roads are recessed into the base top as
   negative space (depth capped at `1.2 mm` or 60% of base thickness). Toggle
   off if you prefer a flat base.
