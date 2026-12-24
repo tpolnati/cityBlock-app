@@ -391,7 +391,7 @@ def fetch_map_data(lat: float, lon: float, radius_m: float) -> MapData:
 
     This is the expensive, network-bound call. Because it is wrapped in
     ``st.cache_data`` and keyed only on the geographic inputs, adjusting any
-    downstream UI control (Z-multiplier, preset, etc.) will reuse this result
+    downstream UI control (detail, product, etc.) will reuse this result
     instead of hitting Overpass again.
     """
     utm_crs = utm_crs_from_latlon(lat, lon)

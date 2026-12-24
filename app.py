@@ -28,22 +28,22 @@ import streamlit as st
 # ---------------------------------------------------------------------------
 # size_mm      : full map footprint (width, height)
 # base_mm      : solid base plate thickness
-# z_mult       : default multiplier on real building heights
+# max_mm       : room above the base (under the frame's light / in the printer)
 # tiles        : grid the map is sliced into, one STL each
 # tile_size_mm : size of one printed STL
 PRESETS: dict[str, dict] = {
     "Desk Block": {
-        "size_mm": (125.0, 175.0), "base_mm": 8.0, "z_mult": 2.5, "max_mm": 50.0,
+        "size_mm": (125.0, 175.0), "base_mm": 8.0, "max_mm": 95.0,
         "tiles": (1, 1), "tile_size_mm": (125.0, 175.0),
         "blurb": "125 × 175 mm, 8 mm base. One STL, plus your frame and light arm.",
     },
     "10×10 Backlit": {
-        "size_mm": (250.0, 250.0), "base_mm": 2.5, "z_mult": 3.5, "max_mm": 100.0,
+        "size_mm": (250.0, 250.0), "base_mm": 2.5, "max_mm": 235.0,
         "tiles": (1, 1), "tile_size_mm": (250.0, 250.0),
         "blurb": "250 × 250 mm, 2.5 mm base for backlighting. One STL.",
     },
     "20×20 Mega": {
-        "size_mm": (500.0, 500.0), "base_mm": 2.5, "z_mult": 3.0, "max_mm": 150.0,
+        "size_mm": (500.0, 500.0), "base_mm": 2.5, "max_mm": 235.0,
         "tiles": (2, 2), "tile_size_mm": (250.0, 250.0),
         "blurb": "500 × 500 mm, 2.5 mm base. Four flush 250 mm STLs.",
     },
@@ -230,16 +230,7 @@ def _settings_panel(product: str) -> None:
     s: dict = {"product": product}
     action = st.container()        # Generate sits on top; it needs the values below
 
-    with st.expander("Heights and detail", expanded=True):
-        s["z_mult"] = st.slider(
-            "Building height ×", 1.0, 6.0, float(preset["z_mult"]), 0.1, "%.1f", key=f"z::{product}",
-            help="Z-axis multiplier: exaggerates building heights for a more dramatic skyline.",
-        )
-        s["max_height_mm"] = st.slider(
-            "Tallest feature (mm)", 10.0, 240.0, preset["max_mm"], 5.0, "%.0f", key=f"max::{product}",
-            help="If the tallest building would print higher than this, the whole city is "
-                 "lowered by the same factor, so buildings keep their true proportions.",
-        )
+    with st.expander("Detail and roofs", expanded=True):
         s["detail_level"] = st.select_slider(
             "Detail", options=list(gp.DETAIL_LEVELS), value=gp.DEFAULT_DETAIL_LEVEL,
             help="Higher levels keep landmarks sharp and rebuild skyscraper setbacks.",
@@ -251,11 +242,6 @@ def _settings_panel(product: str) -> None:
             help="'Mapped only' shapes the roofs OpenStreetMap describes. 'Mapped and typical' "
                  "also gives houses, barns and churches the pitched roof they usually have. "
                  "Needs detail High or Maximum.",
-        )
-        s["overall"] = st.slider(
-            "Overall exaggeration ×", 0.5, 4.0, 1.0, 0.1, "%.1f",
-            help="Scales every building and landmark by the same factor, keeping their "
-                 "proportions. Raise 'Tallest feature' with it.",
         )
 
     with st.expander("Roads, water and parks"):
@@ -277,11 +263,6 @@ def _settings_panel(product: str) -> None:
         )
 
     with st.expander("Landmarks"):
-        s["emphasis"] = st.slider(
-            "Landmark height ×", 1.0, 3.0, 1.0, 0.1, "%.1f", disabled=not level["landmarks"],
-            help="1.0 keeps landmarks in true proportion. Higher makes them taller than "
-                 "they really are next to the city.",
-        )
         s["fetch_models"] = st.toggle(
             "Download real landmark models", False,
             help="Looks on Wikimedia Commons, then Sketchfab if you add a token. Slower. "
@@ -299,10 +280,6 @@ def _settings_panel(product: str) -> None:
             help="Downloads elevation data and sets the buildings on the hills. "
                  "A flat base backlights more evenly.",
         )
-        s["terrain_exagg"] = st.slider(
-            "Hill exaggeration ×", 0.5, 5.0, 2.0, 0.5, "%.1f", disabled=not s["terrain"])
-        s["terrain_cap"] = st.slider(
-            "Tallest hill (mm)", 5.0, 60.0, 25.0, 5.0, "%.0f", disabled=not s["terrain"])
 
     with st.expander("Printing"):
         s["supports"] = st.toggle(
@@ -376,10 +353,7 @@ def _generate(md, s: dict) -> dict:
                                 "flat base. Generate again to retry.")
             status.update(label="Preparing the map geometry…")
         tiles = eng.geometry_processor.prepare_tiles(
-            md, preset, s["z_mult"], detail_level=s["detail_level"],
-            landmark_emphasis=s["emphasis"], max_height_mm=s["max_height_mm"],
-            overall_exaggeration=s["overall"], terrain=dem,
-            terrain_exaggeration=s["terrain_exagg"], terrain_cap_mm=s["terrain_cap"],
+            md, preset, detail_level=s["detail_level"], terrain=dem,
             include_water=s["water"], include_roads=s["roads"], include_parks=s["parks"],
             road_detail=s["road_detail"], min_feature_mm=s["min_feature"],
             roof_mode=s["roofs"],
@@ -425,7 +399,7 @@ def _generate(md, s: dict) -> dict:
         "sources": [src for m in meshes for src in m.model_sources],
         "landmarks": sum(t.landmark_count for t in tiles),
         "heights": (tiles[0].heights_mapped, tiles[0].buildings_total),
-        "scale": (tiles[0].vertical_x, tiles[0].wanted_x, tiles[0].tallest_m, tiles[0].tallest_name),
+        "scale": (tiles[0].vertical_x, 1000 / tiles[0].mm_per_m, tiles[0].tallest_m, tiles[0].tallest_name),
         "roofs": sum(t.roof_count for t in tiles),
         "grounded": sum(t.grounded_count for t in tiles),
         "triangles": sum(m.triangles for m in meshes),
@@ -474,22 +448,17 @@ def _show_model(result: dict) -> None:
     if result["grounded"]:
         facts.append(("floating parts anchored to the base", result["grounded"]))
     _facts(facts)
-    got, wanted, tallest_m, name = result["scale"]
-    s = result["settings"]
+    got, ratio, tallest_m, name = result["scale"]
     if tallest_m:
-        text = (f"Every building uses one height scale: {got:.1f}× the ground scale. "
-                f"The tallest is {name or 'an unnamed building'}, {tallest_m:.0f} m.")
-        if got < wanted * 0.99:
-            needed = math.ceil(s["max_height_mm"] * wanted / got / 5) * 5
-            text += (f" You asked for {wanted:.1f}×; the whole city was lowered to fit "
-                     f"'Tallest feature'. Full height would need {needed} mm.")
-        if got < 0.99:
-            true = math.ceil(s["max_height_mm"] / got / 5) * 5
-            text += (f" Below 1.0× buildings look squatter than they really are; "
-                     f"{true} mm or a larger radius avoids that.")
-        if s["emphasis"] > 1:
-            text += f" Landmarks are {s['emphasis']:.1f}× taller than that."
-        st.caption(text)
+        tallest = f"{name or 'an unnamed building'}, {tallest_m:.0f} m"
+        ratio = round(ratio, -1) if ratio >= 1000 else round(ratio)
+        if got > 0.99:
+            st.caption(f"True 1:{ratio:,.0f} scale in every direction, heights included. "
+                       f"The tallest is {tallest}.")
+        else:
+            st.caption(f"The ground is 1:{ratio:,.0f}. Heights are {got:.0%} of true scale, evenly "
+                       f"across the city, because the tallest ({tallest}) wouldn't fit under the "
+                       "light or in the printer. A larger radius avoids this.")
     known, total = result["heights"]
     if total and known < total:
         st.caption(f"{known / total:.0%} of building heights here come from OpenStreetMap. "

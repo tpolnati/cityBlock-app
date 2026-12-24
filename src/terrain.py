@@ -224,13 +224,13 @@ def fetch_terrain(center_latlon: tuple[float, float], radius_m: float,
 # ---------------------------------------------------------------------------
 def build_tile_terrain(grid: TerrainGrid, *, tcx_m: float, tcy_m: float, scale: float,
                        tile_w_mm: float, tile_h_mm: float, base_mm: float,
-                       elev_ref: float, exaggeration: float, cap_mm: float,
+                       elev_ref: float, height_mm_per_m: float,
                        res: int = 48) -> TileTerrain:
     """Resample the global DEM onto a tile's mm grid, as surface heights.
 
     ``elev_ref`` (usually the whole map's minimum elevation) maps to exactly
     ``base_mm`` so the lowest ground still has a solid base; relief above it is
-    scaled by the map scale and ``exaggeration`` and clamped to ``cap_mm``.
+    scaled by ``height_mm_per_m``, the same height scale the buildings use.
     Sampling at exact tile-box coordinates keeps neighbouring tiles aligned.
     """
     gx = np.linspace(-tile_w_mm / 2.0, tile_w_mm / 2.0, res)
@@ -240,8 +240,6 @@ def build_tile_terrain(grid: TerrainGrid, *, tcx_m: float, tcy_m: float, scale: 
         yc = tcy_m + Y / scale
         for ii, X in enumerate(gx):
             xc = tcx_m + X / scale
-            relief = max(0.0, grid.sample(xc, yc) - elev_ref) * scale * exaggeration
-            if cap_mm > 0:
-                relief = min(relief, cap_mm)
+            relief = max(0.0, grid.sample(xc, yc) - elev_ref) * height_mm_per_m
             z[jj, ii] = base_mm + relief
     return TileTerrain(gx_mm=gx, gy_mm=gy, z_mm=z, base_mm=base_mm)

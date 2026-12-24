@@ -17,7 +17,7 @@ A Streamlit app that takes a **location + radius + preset** and produces
 3. **Project** into a dynamically chosen local UTM zone (metres).
 4. **Validate** — halts with a clear error if no buildings are found.
 5. **Process heights** from `height` (metres or feet) / `building:levels` tags
-   (1 level = 3 m), scaled by the preset's Z-multiplier. Buildings without a
+   (1 level = 3 m), printed at the same scale as the ground. Buildings without a
    height are estimated from similar buildings nearby (see *Accuracy*).
 6. **Build geometry** — crop to the frame, union overlapping footprints, buffer
    roads/waterways into polygons, simplify redundant nodes.
@@ -46,18 +46,18 @@ Then in the browser:
 5. Adjust the settings, then click **Generate model**.
 6. Turn the model around in the 3D preview, then **download** each STL.
 
-> ℹ️ Adjusting the building height (or any 3D option) recomputes **only the mesh** —
+> ℹ️ Adjusting any 3D option recomputes **only the mesh** —
 > the OSM data is cached and is never re-downloaded.
 
 ---
 
 ## Presets
 
-| Preset | Tier | Tile size | Base | Z-mult | Output |
-|---|---|---|---|---|---|
-| **Desk Block** | 1 | 125 × 175 mm | 8.0 mm | 2.5× | 1 STL |
-| **10×10 Backlit** | 2 | 250 × 250 mm | 2.5 mm | 3.5× | 1 STL |
-| **20×20 Mega** | 3 | 250 × 250 mm | 2.5 mm | 3.0× | 4 STLs (500 × 500 mm map sliced into a flush 2 × 2 grid) |
+| Preset | Tier | Tile size | Base | Output |
+|---|---|---|---|---|
+| **Desk Block** | 1 | 125 × 175 mm | 8.0 mm | 1 STL |
+| **10×10 Backlit** | 2 | 250 × 250 mm | 2.5 mm | 1 STL |
+| **20×20 Mega** | 3 | 250 × 250 mm | 2.5 mm | 4 STLs (500 × 500 mm map sliced into a flush 2 × 2 grid) |
 
 All presets include **buildings + waterways + roads + parks**. Tiers 2 and 3 use
 a thin base for LED backlighting; Tier 1 uses a thick solid base for a desk piece.
@@ -79,14 +79,13 @@ What the model takes from the map, and what it does when the map is silent:
   get a pitched one), *Mapped only*, or *Flat*. Needs detail High or Maximum.
 - **Sea and harbours** are built from OSM's coastline. Piers, breakwaters and
   buildings in the water stay solid.
-- **One scale for everything.** Every building, landmark, 3D part and tile uses
-  the same height scale, so a building twice as tall in reality prints twice as
-  tall. Footprints are always true to scale. If the tallest building would pass
-  *Tallest feature*, the whole city is lowered by the same factor; the result
-  page shows the scale used and what set it. Exceptions, for printability:
-  buildings under 0.4 mm are raised to 0.4 mm, heights are rounded to 0.1 mm,
-  and spires under 0.8 mm wide are widened. *Landmark height ×* above 1.0
-  deliberately breaks the proportions.
+- **True scale, no exaggeration.** Heights use the same scale as the ground, for
+  every building, landmark, 3D part, hill and tile, so the model is a real
+  miniature. If the tallest point wouldn't fit under the frame's light (95 mm
+  above the base) or in the printer (235 mm), all heights are lowered by the same
+  factor and the result page says so. Exceptions, for printability: buildings
+  under 0.4 mm are raised to 0.4 mm, heights are rounded to 0.1 mm, and spires
+  under 0.8 mm wide are widened. A smaller radius makes everything bigger.
 - **Storey heights:** buildings mapped only by storeys use the metres per storey
   learned from local buildings that have both, or 3 m where there are too few.
 - **3D parts** that don't cover their whole building get the uncovered area
@@ -117,8 +116,7 @@ Burj Khalifa should be won't do. The app handles this with three mechanisms:
   centre (e.g. Liberty Island is ~2.5 km from Lower Manhattan), so widen the
   radius or centre the search on the attraction to include it.*
 - **True proportions.** A landmark and its setbacks use the same height scale as
-  the rest of the city. In a frame with an 828 m tower capped at 50 mm, a 200 m
-  setback prints 12 mm high, and so does a 200 m neighbour.
+  the rest of the city.
 
 ### Detail levels
 
@@ -127,13 +125,6 @@ Burj Khalifa should be won't do. The app handles this with three mechanisms:
 | **Standard** | off | off | coarse | Fast drafts; flat-topped prisms |
 | **High** (default) | on | on | light on landmarks | Most maps — sharp landmarks, fast bulk |
 | **Maximum** | on | on | none | Hero pieces; every node preserved |
-
-The **Landmark height ×** slider adds extra height to landmarks/parts so they
-tower further above the city; **Tallest feature** caps the tallest feature so
-prints stay sensible. Changing any of these recomputes the mesh only — no refetch.
-
-**Overall exaggeration ×** multiplies every height by the same factor after the
-**Tallest feature** limit is applied.
 
 ### Detailed landmark models (recognisable icons)
 
@@ -257,8 +248,7 @@ places like San Francisco, Rome or Lisbon actually read as hilly.
   30 m, then Open-Elevation as fallback) — no key, cached.
 - **Draping:** each building/landmark sits on the ground height at its footprint;
   water, roads and parks are laid as thin layers that follow the surface.
-- **Controls:** **Hill exaggeration ×** (real relief is subtle at map scale)
-  and **Tallest hill (mm)** to keep prints sensible. The lowest ground
+- **Scale:** hills use the same true height scale as the buildings. The lowest ground
   still keeps a solid base thickness, and the result stays watertight.
 - **Tiling:** the Tier-3 mega map samples terrain at exact tile edges, so the
   four tiles line up seamlessly.
@@ -327,19 +317,18 @@ detail, height or model options recomputes the mesh only — never the OSM data.
 | Heights by type (when unmapped) | `geometry_processor.TYPICAL_HEIGHT_M` | by building type |
 | Thinnest spire / flattest roof printed | `geometry_processor.MIN_SPIRE_MM / MIN_ROOF_MM` | 0.8 / 0.3 mm |
 | Detail-level simplify tolerances | `geometry_processor.DETAIL_LEVELS` | 0.0–0.30 m |
-| Max relief height (cap) | `max_mm` in `app.PRESETS` | 50 / 100 / 150 mm by product |
+| Room above the base | `max_mm` in `app.PRESETS` | 95 mm Desk Block, 235 mm others |
 | Landmark height thresholds | `geometry_processor.LANDMARK_*_HEIGHT_M` | 60 / 120 m |
-| Terrain exaggeration / cap | `geometry_processor.DEFAULT_TERRAIN_EXAGG / _CAP_MM` | 2.0× / 25 mm |
 | Terrain grid / tile resolution | `terrain.fetch_terrain grid_n`, `TERRAIN_TILE_RES` | 56 / 48 |
 | Height bin size | `geometry_processor.HEIGHT_BIN_MM` | 0.1 mm |
 | Road / waterway widths | `geometry_processor.ROAD_WIDTH_M / WATERWAY_WIDTH_M` | by OSM class, unless mapped |
-| Raised road height | `mesh_generator.ROAD_RAISE_MM` | 0.6 mm |
+| Raised road height | `mesh_generator.ROAD_RAISE_MM` | 0.4 mm |
 | Bridge clearance / deck / pier spacing | `mesh_generator.BRIDGE_CLEARANCE_MM / _DECK_MM / _PIER_SPACING_MM` | 2.2 / 0.9 / 16 mm |
 | Print support max span / post size | `mesh_generator.SUPPORT_MAX_SPAN_MM / SUPPORT_POST_MM` | 8 / 0.9 mm |
 | Minimum printable feature | `geometry_processor.DEFAULT_MIN_FEATURE_MM` | 0.1 mm |
 | Carve depth | `mesh_generator.CARVE_MAX_MM` | 1.2 mm |
 | Building base embed | `mesh_generator.EMBED_MM` | 0.2 mm |
-| Park pad thickness | `mesh_generator.PARK_MAX_MM` | 0.8 mm |
+| Park pad thickness | `mesh_generator.PARK_MAX_MM` | 0.2 mm |
 
 ---
 

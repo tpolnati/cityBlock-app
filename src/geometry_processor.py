@@ -17,15 +17,14 @@ recognisable in the print, so they get special treatment:
   ``man_made``/``wikidata``…, notable ``building`` values, or sheer height) and
   are kept at full footprint fidelity (little/no simplification) and never merged
   into neighbours.
-* A **Landmark emphasis** multiplier lets these features tower above the urban
-  fabric so they visually pop.
+* Everything uses one height scale, the same as the ground scale, so proportions
+  are those of the real city.
 
 The ``Detail Level`` chosen in the UI selects how aggressively to apply the above.
 """
 
 from __future__ import annotations
 
-import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -51,9 +50,6 @@ MAX_REAL_HEIGHT_M = 900.0       # taller than any building: treat the tag as a t
 HEIGHT_BIN_MM = 0.1            # height rounding (half a print layer) for footprint unioning
 MIN_BUILDING_MM = 0.4            # floor on printed building height (mm)
 MIN_PART_MM = 0.2            # floor on printed thickness of a single 3D part
-DEFAULT_MAX_HEIGHT_MM = 50.0     # printable ceiling for the tallest feature (0 = off)
-DEFAULT_TERRAIN_EXAGG = 2.0      # vertical exaggeration for terrain relief
-DEFAULT_TERRAIN_CAP_MM = 25.0    # max printed terrain relief above the base (0 = off)
 TERRAIN_TILE_RES = 48            # per-tile terrain heightmap resolution
 
 # A building counts as a landmark (recognisable attraction) if it carries any of
@@ -234,7 +230,7 @@ class TileGeom:
     heights_mapped: int = 0
     # The one height scale used on every tile, and what decided it.
     vertical_x: float = 1.0                 # printed height / true-scale height
-    wanted_x: float = 1.0                   # what the height slider asked for
+    mm_per_m: float = 1.0                   # ground scale
     tallest_m: float = 0.0
     tallest_name: str | None = None
 
@@ -704,15 +700,15 @@ def _open_min_feature(geom, min_mm: float):
     return opened if (opened is not None and not opened.is_empty) else None
 
 
-def height_scale(tallest_m: float, wanted: float, cap_mm: float) -> float:
+def height_scale(scale: float, tallest_m: float, room_mm: float) -> float:
     """Printed millimetres per real metre of height: ONE value for the whole map.
 
-    If the tallest building would pass ``cap_mm``, everything is lowered by the
-    same factor, so a building twice as tall in reality always prints twice as tall.
+    It is the ground scale, so the model is a true miniature. Only if the tallest
+    point would not fit in ``room_mm`` is everything lowered by the same factor.
     """
-    if cap_mm <= 0 or tallest_m * wanted <= cap_mm:
-        return wanted
-    return cap_mm / tallest_m
+    if room_mm <= 0 or tallest_m * scale <= room_mm:
+        return scale
+    return room_mm / tallest_m
 
 
 def _to_tile_mm(geom, tcx_m: float, tcy_m: float, scale: float):
@@ -1060,15 +1056,9 @@ def _prepare_attractions(gdf: gpd.GeoDataFrame, buildings: gpd.GeoDataFrame):
 def prepare_tiles(
     map_data: MapData,
     preset: dict,
-    z_mult: float,
     *,
     detail_level: str = DEFAULT_DETAIL_LEVEL,
-    landmark_emphasis: float = 1.0,
-    max_height_mm: float = DEFAULT_MAX_HEIGHT_MM,
-    overall_exaggeration: float = 1.0,
     terrain=None,
-    terrain_exaggeration: float = DEFAULT_TERRAIN_EXAGG,
-    terrain_cap_mm: float = DEFAULT_TERRAIN_CAP_MM,
     include_water: bool = True,
     include_roads: bool = True,
     include_parks: bool = True,
@@ -1078,8 +1068,8 @@ def prepare_tiles(
 ) -> list[TileGeom]:
     """Turn fetched OSM layers into a list of millimetre-space ``TileGeom`` tiles.
 
-    Re-running with new ``z_mult`` / ``detail_level`` / ``landmark_emphasis``
-    recomputes geometry only — it never touches the network.
+    Heights use the ground scale (no exaggeration). ``preset["max_mm"]`` is the
+    room above the base; see ``height_scale``. Never touches the network.
     """
     level = DETAIL_LEVELS.get(detail_level, DETAIL_LEVELS[DEFAULT_DETAIL_LEVEL])
     cx, cy = project_center(map_data.center_latlon, map_data.utm_crs)
@@ -1155,23 +1145,21 @@ def prepare_tiles(
     tile_h_m = (2.0 * half_h_m) / tiles_y
     tile_w_mm, tile_h_mm = preset["tile_size_mm"]
 
-    overall = max(0.0, overall_exaggeration)
     # One height scale for every building, landmark and part on every tile, set
     # by the tallest building inside the frame.
     crop = box(-half_w_m, -half_h_m, half_w_m, half_h_m)
-    tallest, tallest_m, tallest_name = 0.0, 0.0, None
-    emphasis = max(0.0, landmark_emphasis)
-    for gdf, column, mult in ((bulk, "height_m", 1.0), (detail, "cluster_h_m", emphasis)):
+    tallest_m, tallest_name = 0.0, None
+    for gdf, column in ((bulk, "height_m"), (detail, "cluster_h_m")):
         if gdf is not None and not gdf.empty:
             inside = gdf[gdf.intersects(crop)]
             if len(inside):
                 row = inside.iloc[int(np.argmax(inside[column].to_numpy(dtype=float)))]
-                if float(row[column]) * mult > tallest:
-                    tallest_m = float(row[column])
-                    tallest, tallest_name = tallest_m * mult, clean_name(row.get("lm_name"))
-    mm_per_m = height_scale(tallest, z_mult * scale, max_height_mm)
+                if float(row[column]) > tallest_m:
+                    tallest_m, tallest_name = float(row[column]), clean_name(row.get("lm_name"))
+    hills_m = float(np.nanmax(terrain.z_m)) - terrain.elev_min if terrain is not None else 0.0
+    mm_per_m = height_scale(scale, tallest_m + hills_m, preset.get("max_mm", 0.0))
     if detail is not None and not detail.empty:
-        detail = _assign_detail_heights(detail, overall * mm_per_m * emphasis)
+        detail = _assign_detail_heights(detail, mm_per_m)
 
     # With terrain, buildings are draped onto the surface individually, so we must
     # not union footprints into shared height bins (each needs its own ground).
@@ -1193,7 +1181,7 @@ def prepare_tiles(
                 name=name,
                 size_w_mm=tile_w_mm, size_h_mm=tile_h_mm, base_mm=preset["base_mm"],
                 buildings_total=stats[0], heights_mapped=stats[1],
-                vertical_x=overall * mm_per_m / scale, wanted_x=overall * z_mult,
+                vertical_x=mm_per_m / scale, mm_per_m=scale,
                 tallest_m=tallest_m, tallest_name=tallest_name,
                 water=_open_min_feature(_to_tile_mm(_crop(water_geom, tile_box), tcx, tcy, scale), min_feature_mm),
                 roads=_open_min_feature(_to_tile_mm(_crop(roads_geom, tile_box), tcx, tcy, scale), min_feature_mm),
@@ -1205,15 +1193,14 @@ def prepare_tiles(
                 tile.terrain = terrain_mod.build_tile_terrain(
                     terrain, tcx_m=tcx, tcy_m=tcy, scale=scale,
                     tile_w_mm=tile_w_mm, tile_h_mm=tile_h_mm, base_mm=preset["base_mm"],
-                    elev_ref=elev_ref, exaggeration=terrain_exaggeration,
-                    cap_mm=terrain_cap_mm, res=TERRAIN_TILE_RES,
+                    elev_ref=elev_ref, height_mm_per_m=mm_per_m, res=TERRAIN_TILE_RES,
                 )
 
             if bulk is not None and not bulk.empty:
                 in_tile = gpd.clip(bulk, tile_box)
                 in_tile = in_tile[in_tile.geometry.geom_type.isin(["Polygon", "MultiPolygon"])]
                 tile.building_bins, roofed = _bin_buildings(
-                    in_tile, tcx, tcy, scale, overall * mm_per_m,
+                    in_tile, tcx, tcy, scale, mm_per_m,
                     min_feature_mm, union=not use_terrain)
                 tile.detail_buildings = [piece for piece, _ in roofed]
                 tile.detail_roofs = [roof for _, roof in roofed]

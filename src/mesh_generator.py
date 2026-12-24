@@ -36,9 +36,9 @@ CARVE_MAX_MM = 1.2
 # How far (mm) buildings/parks sink into the base top to guarantee a solid weld.
 EMBED_MM = 0.2
 # Thin raised park layer thickness (mm).
-PARK_MAX_MM = 0.8
+PARK_MAX_MM = 0.2
 # Raised-road ribbon thickness (mm).
-ROAD_RAISE_MM = 0.6
+ROAD_RAISE_MM = 0.4
 # Densify draped layers to this edge length (mm) so long roads follow the terrain
 # instead of jumping between sparse vertices.
 DRAPE_SEGMENT_MM = 1.5
