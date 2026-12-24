@@ -79,9 +79,16 @@ What the model takes from the map, and what it does when the map is silent:
   get a pitched one), *Mapped only*, or *Flat*. Needs detail High or Maximum.
 - **Sea and harbours** are built from OSM's coastline. Piers, breakwaters and
   buildings in the water stay solid.
-- **Relative heights:** if everything fits under *Tallest feature*, heights are
-  to scale. Otherwise they are eased so the tallest just fits and towers still
-  print at clearly different heights.
+- **One scale for everything.** Every building, landmark, 3D part and tile uses
+  the same height scale, so a building twice as tall in reality prints twice as
+  tall. Footprints are always true to scale. If the tallest building would pass
+  *Tallest feature*, the whole city is lowered by the same factor; the result
+  page shows the scale used and what set it. Exceptions, for printability:
+  buildings under 0.4 mm are raised to 0.4 mm, heights are rounded to 0.1 mm,
+  and spires under 0.8 mm wide are widened. *Landmark height ×* above 1.0
+  deliberately breaks the proportions.
+- **Storey heights:** buildings mapped only by storeys use the metres per storey
+  learned from local buildings that have both, or 3 m where there are too few.
 - **3D parts** that don't cover their whole building get the uncovered area
   filled in as a lower block, so there are no holes at a tower's foot.
 - **Roads** use `width` or `lanes` when mapped. Tunnels and underground
@@ -109,12 +116,9 @@ Burj Khalifa should be won't do. The app handles this with three mechanisms:
   marker) instead of being missing entirely. *Note: some sit outside a city
   centre (e.g. Liberty Island is ~2.5 km from Lower Manhattan), so widen the
   radius or centre the search on the attraction to include it.*
-- **Printable height with preserved silhouette.** A landmark's parts are scaled
-  *proportionally to that building's own height*, and the overall top is bounded
-  by **Tallest feature** via a smooth curve. So an 828 m tower tops out
-  at (say) 50 mm instead of printing a metre tall — while the 200 / 450 / 650 m
-  setbacks keep their exact ratios and the spire still reads as the spire. Small
-  buildings nearby stay near true-to-scale.
+- **True proportions.** A landmark and its setbacks use the same height scale as
+  the rest of the city. In a frame with an 828 m tower capped at 50 mm, a 200 m
+  setback prints 12 mm high, and so does a 200 m neighbour.
 
 ### Detail levels
 
@@ -128,10 +132,8 @@ The **Landmark height ×** slider adds extra height to landmarks/parts so they
 tower further above the city; **Tallest feature** caps the tallest feature so
 prints stay sensible. Changing any of these recomputes the mesh only — no refetch.
 
-**Overall exaggeration ×** scales *every* building and landmark height by the same
-factor, so their **relative proportions are preserved** (unlike the Z-multiplier,
-which — with the soft cap — compresses the tallest features). Pair it with a high
-**Tallest feature** for close-to-true-scale proportions across the whole map.
+**Overall exaggeration ×** multiplies every height by the same factor after the
+**Tallest feature** limit is applied.
 
 ### Detailed landmark models (recognisable icons)
 
@@ -150,8 +152,8 @@ right place and a printable height. Sources are tried best-first:
    its OSM `building:part` massing plus a reconstructed roof (dome/spire/…), which
    is already far more recognisable than a flat box.
 
-A fetched model is oriented Z-up, uniformly scaled to the landmark's printable
-height, and placed at its footprint centroid. Downloads are cached, so re-exports
+A fetched model is oriented Z-up, given the landmark's printable height and its
+true ground width, and placed at its footprint centroid. Downloads are cached, so re-exports
 don't re-fetch. The export panel lists which landmarks got a detailed model and
 from where.
 
@@ -321,15 +323,15 @@ detail, height or model options recomputes the mesh only — never the OSM data.
 
 | Parameter | Location | Default |
 |---|---|---|
-| Level height | `geometry_processor.LEVEL_HEIGHT_M` | 3.0 m |
+| Level height | `geometry_processor.LEVEL_HEIGHT_M` | 3.0 m, unless learned locally |
 | Heights by type (when unmapped) | `geometry_processor.TYPICAL_HEIGHT_M` | by building type |
 | Thinnest spire / flattest roof printed | `geometry_processor.MIN_SPIRE_MM / MIN_ROOF_MM` | 0.8 / 0.3 mm |
 | Detail-level simplify tolerances | `geometry_processor.DETAIL_LEVELS` | 0.0–0.30 m |
-| Max relief height (cap) | `geometry_processor.DEFAULT_MAX_HEIGHT_MM` | 50 mm |
+| Max relief height (cap) | `max_mm` in `app.PRESETS` | 50 / 100 / 150 mm by product |
 | Landmark height thresholds | `geometry_processor.LANDMARK_*_HEIGHT_M` | 60 / 120 m |
 | Terrain exaggeration / cap | `geometry_processor.DEFAULT_TERRAIN_EXAGG / _CAP_MM` | 2.0× / 25 mm |
 | Terrain grid / tile resolution | `terrain.fetch_terrain grid_n`, `TERRAIN_TILE_RES` | 56 / 48 |
-| Height bin size | `geometry_processor.HEIGHT_BIN_MM` | 0.2 mm |
+| Height bin size | `geometry_processor.HEIGHT_BIN_MM` | 0.1 mm |
 | Road / waterway widths | `geometry_processor.ROAD_WIDTH_M / WATERWAY_WIDTH_M` | by OSM class, unless mapped |
 | Raised road height | `mesh_generator.ROAD_RAISE_MM` | 0.6 mm |
 | Bridge clearance / deck / pier spacing | `mesh_generator.BRIDGE_CLEARANCE_MM / _DECK_MM / _PIER_SPACING_MM` | 2.2 / 0.9 / 16 mm |

@@ -33,17 +33,17 @@ import streamlit as st
 # tile_size_mm : size of one printed STL
 PRESETS: dict[str, dict] = {
     "Desk Block": {
-        "size_mm": (125.0, 175.0), "base_mm": 8.0, "z_mult": 2.5,
+        "size_mm": (125.0, 175.0), "base_mm": 8.0, "z_mult": 2.5, "max_mm": 50.0,
         "tiles": (1, 1), "tile_size_mm": (125.0, 175.0),
         "blurb": "125 × 175 mm, 8 mm base. One STL, plus your frame and light arm.",
     },
     "10×10 Backlit": {
-        "size_mm": (250.0, 250.0), "base_mm": 2.5, "z_mult": 3.5,
+        "size_mm": (250.0, 250.0), "base_mm": 2.5, "z_mult": 3.5, "max_mm": 100.0,
         "tiles": (1, 1), "tile_size_mm": (250.0, 250.0),
         "blurb": "250 × 250 mm, 2.5 mm base for backlighting. One STL.",
     },
     "20×20 Mega": {
-        "size_mm": (500.0, 500.0), "base_mm": 2.5, "z_mult": 3.0,
+        "size_mm": (500.0, 500.0), "base_mm": 2.5, "z_mult": 3.0, "max_mm": 150.0,
         "tiles": (2, 2), "tile_size_mm": (250.0, 250.0),
         "blurb": "500 × 500 mm, 2.5 mm base. Four flush 250 mm STLs.",
     },
@@ -236,9 +236,9 @@ def _settings_panel(product: str) -> None:
             help="Z-axis multiplier: exaggerates building heights for a more dramatic skyline.",
         )
         s["max_height_mm"] = st.slider(
-            "Tallest feature (mm)", 10.0, 150.0, float(gp.DEFAULT_MAX_HEIGHT_MM), 5.0, "%.0f",
-            help="The tallest towers ease towards this height, so an 800 m tower doesn't "
-                 "print a metre tall. Small buildings stay near true to scale.",
+            "Tallest feature (mm)", 10.0, 240.0, preset["max_mm"], 5.0, "%.0f", key=f"max::{product}",
+            help="If the tallest building would print higher than this, the whole city is "
+                 "lowered by the same factor, so buildings keep their true proportions.",
         )
         s["detail_level"] = st.select_slider(
             "Detail", options=list(gp.DETAIL_LEVELS), value=gp.DEFAULT_DETAIL_LEVEL,
@@ -279,7 +279,8 @@ def _settings_panel(product: str) -> None:
     with st.expander("Landmarks"):
         s["emphasis"] = st.slider(
             "Landmark height ×", 1.0, 3.0, 1.0, 0.1, "%.1f", disabled=not level["landmarks"],
-            help="Extra height for landmarks so they tower over the city.",
+            help="1.0 keeps landmarks in true proportion. Higher makes them taller than "
+                 "they really are next to the city.",
         )
         s["fetch_models"] = st.toggle(
             "Download real landmark models", False,
@@ -424,6 +425,7 @@ def _generate(md, s: dict) -> dict:
         "sources": [src for m in meshes for src in m.model_sources],
         "landmarks": sum(t.landmark_count for t in tiles),
         "heights": (tiles[0].heights_mapped, tiles[0].buildings_total),
+        "scale": (tiles[0].vertical_x, tiles[0].wanted_x, tiles[0].tallest_m, tiles[0].tallest_name),
         "roofs": sum(t.roof_count for t in tiles),
         "grounded": sum(t.grounded_count for t in tiles),
         "triangles": sum(m.triangles for m in meshes),
@@ -472,6 +474,22 @@ def _show_model(result: dict) -> None:
     if result["grounded"]:
         facts.append(("floating parts anchored to the base", result["grounded"]))
     _facts(facts)
+    got, wanted, tallest_m, name = result["scale"]
+    s = result["settings"]
+    if tallest_m:
+        text = (f"Every building uses one height scale: {got:.1f}× the ground scale. "
+                f"The tallest is {name or 'an unnamed building'}, {tallest_m:.0f} m.")
+        if got < wanted * 0.99:
+            needed = math.ceil(s["max_height_mm"] * wanted / got / 5) * 5
+            text += (f" You asked for {wanted:.1f}×; the whole city was lowered to fit "
+                     f"'Tallest feature'. Full height would need {needed} mm.")
+        if got < 0.99:
+            true = math.ceil(s["max_height_mm"] / got / 5) * 5
+            text += (f" Below 1.0× buildings look squatter than they really are; "
+                     f"{true} mm or a larger radius avoids that.")
+        if s["emphasis"] > 1:
+            text += f" Landmarks are {s['emphasis']:.1f}× taller than that."
+        st.caption(text)
     known, total = result["heights"]
     if total and known < total:
         st.caption(f"{known / total:.0%} of building heights here come from OpenStreetMap. "

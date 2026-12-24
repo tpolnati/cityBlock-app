@@ -208,14 +208,16 @@ def fit_model(
     up_axis: str = "z",
     rotate_deg: float = 0.0,
     max_footprint_mm: float | None = None,
+    vertical_x: float = 1.0,
 ) -> trimesh.Trimesh | None:
     """Scale/orient/place a downloaded model so it sits on the tile as a landmark.
 
-    The model is oriented Z-up, uniformly scaled so its height equals
-    ``target_height_mm`` (preserving its proportions), optionally rotated about Z,
-    then dropped onto the base top at ``centroid_mm`` with a slight embed so it
-    welds to the plate. If scaling to height would make the footprint wildly
-    larger than the real one, it is clamped down to ``max_footprint_mm``.
+    The model is oriented Z-up and made exactly ``target_height_mm`` tall. Its
+    width follows the map: ``vertical_x`` is how much this map exaggerates heights,
+    so the width is scaled by that much less, like every other building. A model
+    that includes its grounds is narrowed to ``max_footprint_mm``; its height is
+    never changed. It is then dropped onto the base top at ``centroid_mm`` with a
+    slight embed so it welds to the plate.
     """
     if model is None or model.is_empty:
         return None
@@ -231,14 +233,12 @@ def fit_model(
     if ext[2] <= 0:
         return None
 
-    # Uniform scale to the requested print height.
-    scale = target_height_mm / ext[2]
-    # Don't let a tall-but-skinny model balloon past the real footprint.
+    # Height to the map's height scale, width to its ground scale.
+    tall = target_height_mm / ext[2]
+    wide = tall / (vertical_x if vertical_x > 0 else 1.0)
     if max_footprint_mm and max_footprint_mm > 0:
-        footprint_after = max(ext[0], ext[1]) * scale
-        if footprint_after > max_footprint_mm:
-            scale = max_footprint_mm / max(ext[0], ext[1])
-    m.apply_scale(scale)
+        wide = min(wide, max_footprint_mm / max(ext[0], ext[1]))
+    m.apply_transform(np.diag([wide, wide, tall, 1.0]))
 
     if rotate_deg:
         m.apply_transform(

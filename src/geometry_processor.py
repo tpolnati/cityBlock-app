@@ -26,7 +26,6 @@ The ``Detail Level`` chosen in the UI selects how aggressively to apply the abov
 from __future__ import annotations
 
 import math
-import random
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -49,9 +48,9 @@ from src.osm_fetcher import MapData
 # ---------------------------------------------------------------------------
 LEVEL_HEIGHT_M = 3.0            # 1 building level == 3 metres (per brief)
 MAX_REAL_HEIGHT_M = 900.0       # taller than any building: treat the tag as a typo
-HEIGHT_BIN_MM = 0.2            # height quantisation (one print layer) for footprint unioning
-MIN_BUILDING_MM = 0.6            # floor on printed building height (mm)
-MIN_PART_MM = 0.4            # floor on printed thickness of a single 3D part
+HEIGHT_BIN_MM = 0.1            # height rounding (half a print layer) for footprint unioning
+MIN_BUILDING_MM = 0.4            # floor on printed building height (mm)
+MIN_PART_MM = 0.2            # floor on printed thickness of a single 3D part
 DEFAULT_MAX_HEIGHT_MM = 50.0     # printable ceiling for the tallest feature (0 = off)
 DEFAULT_TERRAIN_EXAGG = 2.0      # vertical exaggeration for terrain relief
 DEFAULT_TERRAIN_CAP_MM = 25.0    # max printed terrain relief above the base (0 = off)
@@ -185,6 +184,7 @@ class LandmarkRecord:
     centroid_mm: tuple[float, float]
     target_height_mm: float                 # full printed height (for model scaling)
     max_footprint_mm: float                 # real footprint extent (clamps model width)
+    vertical_x: float                       # printed height / true-scale height
     footprint_mm: object                    # shapely geometry (union of the group)
     wall_pieces: list[tuple[float, float, object]] = field(default_factory=list)
     # One entry per wall piece: a RoofSpec, or None for a flat top.
@@ -232,6 +232,11 @@ class TileGeom:
     # Where the heights came from, for the whole map.
     buildings_total: int = 0
     heights_mapped: int = 0
+    # The one height scale used on every tile, and what decided it.
+    vertical_x: float = 1.0                 # printed height / true-scale height
+    wanted_x: float = 1.0                   # what the height slider asked for
+    tallest_m: float = 0.0
+    tallest_name: str | None = None
 
     @property
     def building_count_bins(self) -> int:
@@ -345,7 +350,30 @@ def is_attraction(row) -> bool:
     return any(_truthy(_get(row, k)) for k in ("tourism", "historic", "man_made"))
 
 
-def mapped_height(row) -> float | None:
+# Buildings with taller storeys than homes.
+TALL_STOREY_TYPES = {"office", "commercial", "retail", "hotel", "hospital", "industrial",
+                     "warehouse", "public", "civic", "government", "university"}
+
+
+def _storey_heights(rows: list) -> dict[bool, float]:
+    """Metres per storey here, for homes (False) and offices/shops (True).
+
+    Learned from buildings that have both a height and a storey count, so a
+    building with only one of the two sits right next to its neighbours.
+    ``LEVEL_HEIGHT_M`` is used where the map has too few of them.
+    """
+    seen: dict[bool, list[float]] = {False: [], True: []}
+    for row in rows:
+        height = _parse_metres(_get(row, "height"))
+        levels = _parse_float(_get(row, "building:levels"))
+        if height and levels and levels >= 2 and _truthy(_get(row, "building")):
+            levels += max(_parse_float(_get(row, "roof:levels")) or 0.0, 0.0)
+            if 2.4 <= height / levels <= 6.0:
+                seen[_kind(row, "building") in TALL_STOREY_TYPES].append(height / levels)
+    return {tall: float(np.median(v)) if len(v) >= 8 else LEVEL_HEIGHT_M for tall, v in seen.items()}
+
+
+def mapped_height(row, storey_m: float = LEVEL_HEIGHT_M) -> float | None:
     """The real top of a building in metres, from its own tags; None if unmapped."""
     top = _parse_metres(_get(row, "height")) or _parse_metres(_get(row, "building:height"))
     if top is None or top <= 0:
@@ -353,15 +381,15 @@ def mapped_height(row) -> float | None:
         if levels is None or levels <= 0:
             return None
         # building:levels leaves out the floors inside the roof.
-        top = (levels + max(_parse_float(_get(row, "roof:levels")) or 0.0, 0.0)) * LEVEL_HEIGHT_M
+        top = (levels + max(_parse_float(_get(row, "roof:levels")) or 0.0, 0.0)) * storey_m
     return top if top <= MAX_REAL_HEIGHT_M else None
 
 
-def mapped_bottom(row) -> float:
+def mapped_bottom(row, storey_m: float = LEVEL_HEIGHT_M) -> float:
     """How high above the ground a part starts (``min_height`` / ``min_level``)."""
     bottom = _parse_metres(_get(row, "min_height"))
     if bottom is None:
-        bottom = (_parse_float(_get(row, "min_level")) or 0.0) * LEVEL_HEIGHT_M
+        bottom = (_parse_float(_get(row, "min_level")) or 0.0) * storey_m
     return max(0.0, bottom)
 
 
@@ -440,9 +468,7 @@ def estimate_heights(work: gpd.GeoDataFrame, tops: list) -> list[float]:
                 order = np.argsort(shapely.distance(points[pool[near]], points[i]))[:9]
                 out[i] = float(np.median(pool_h[near[order]]))
                 continue
-        # A little variety, always the same for the same building.
-        jitter = random.Random(f"{points[i].x:.0f},{points[i].y:.0f}").uniform(0.88, 1.12)
-        out[i] = typical * jitter
+        out[i] = typical
     return out
 
 
@@ -678,18 +704,15 @@ def _open_min_feature(geom, min_mm: float):
     return opened if (opened is not None and not opened.is_empty) else None
 
 
-def height_curve(tallest_mm: float, cap_mm: float):
-    """How real (scaled) heights map to printed heights, for one map.
+def height_scale(tallest_m: float, wanted: float, cap_mm: float) -> float:
+    """Printed millimetres per real metre of height: ONE value for the whole map.
 
-    If everything fits under ``cap_mm``, heights are exactly to scale. Otherwise
-    the tallest building prints at the cap and the rest are eased down by
-    ``h / (1 + h/k)``: low buildings stay near true scale and towers keep clearly
-    different heights, instead of all flattening out near the cap.
+    If the tallest building would pass ``cap_mm``, everything is lowered by the
+    same factor, so a building twice as tall in reality always prints twice as tall.
     """
-    if cap_mm <= 0 or tallest_mm <= cap_mm:
-        return lambda h: h
-    k = cap_mm * tallest_mm / (tallest_mm - cap_mm)
-    return lambda h: h / (1.0 + h / k) if h > 0 else h
+    if cap_mm <= 0 or tallest_m * wanted <= cap_mm:
+        return wanted
+    return cap_mm / tallest_m
 
 
 def _to_tile_mm(geom, tcx_m: float, tcy_m: float, scale: float):
@@ -769,7 +792,10 @@ def _annotate(buildings: gpd.GeoDataFrame, level: dict, roof_mode: str) -> gpd.G
     rows = [row for _, row in work.iterrows()]
     attraction = [is_attraction(row) for row in rows]
     is_part = [_truthy(_get(r, "building:part")) and not _truthy(_get(r, "building")) for r in rows]
-    mapped = [monument_size(r)[0] if a else mapped_height(r) for r, a in zip(rows, attraction)]
+    by_type = _storey_heights(rows)
+    storey = [by_type[_kind(r, "building") in TALL_STOREY_TYPES] for r in rows]
+    mapped = [monument_size(r)[0] if a else mapped_height(r, m)
+              for r, a, m in zip(rows, attraction, storey)]
 
     # Estimates look at whole buildings only; a part without a height is settled
     # later from the building it belongs to.
@@ -784,7 +810,7 @@ def _annotate(buildings: gpd.GeoDataFrame, level: dict, roof_mode: str) -> gpd.G
     cols = {k: [] for k in ("zb_m", "zt_m", "_landmark", "lm_qid", "lm_name",
                             "roof_shape", "roof_frac", "roof_dir", "roof_across")}
     for i, row in enumerate(rows):
-        bottom = mapped_bottom(row)
+        bottom = mapped_bottom(row, storey[i])
         top = tops[i]
         if top is None or top <= bottom:
             top = bottom + (LEVEL_HEIGHT_M if is_part[i] else 6.0)
@@ -812,7 +838,7 @@ def _annotate(buildings: gpd.GeoDataFrame, level: dict, roof_mode: str) -> gpd.G
                 if not rise or rise <= 0:
                     levels = _parse_float(_get(row, "roof:levels"))
                     from_levels = _parse_metres(_get(row, "height")) is None and mapped[i] is not None
-                    rise = (levels * LEVEL_HEIGHT_M if levels and levels > 0
+                    rise = (levels * storey[i] if levels and levels > 0
                             else _default_rise_m(shape, raw, frame[3], top - bottom))
                     if from_levels and not levels and not attraction[i]:
                         top += rise              # building:levels stops at the eaves
@@ -1130,17 +1156,22 @@ def prepare_tiles(
     tile_w_mm, tile_h_mm = preset["tile_size_mm"]
 
     overall = max(0.0, overall_exaggeration)
-    detail_mult = z_mult * max(0.0, landmark_emphasis)
-    # Heights are eased only as much as the tallest building in the frame needs.
+    # One height scale for every building, landmark and part on every tile, set
+    # by the tallest building inside the frame.
     crop = box(-half_w_m, -half_h_m, half_w_m, half_h_m)
-    tallest = 0.0
-    for gdf, column, mult in ((bulk, "height_m", z_mult), (detail, "cluster_h_m", detail_mult)):
+    tallest, tallest_m, tallest_name = 0.0, 0.0, None
+    emphasis = max(0.0, landmark_emphasis)
+    for gdf, column, mult in ((bulk, "height_m", 1.0), (detail, "cluster_h_m", emphasis)):
         if gdf is not None and not gdf.empty:
-            inside = gdf[column][gdf.intersects(crop)]
-            tallest = max(tallest, float(inside.max()) * mult * scale if len(inside) else 0.0)
-    curve = height_curve(tallest, max_height_mm)
+            inside = gdf[gdf.intersects(crop)]
+            if len(inside):
+                row = inside.iloc[int(np.argmax(inside[column].to_numpy(dtype=float)))]
+                if float(row[column]) * mult > tallest:
+                    tallest_m = float(row[column])
+                    tallest, tallest_name = tallest_m * mult, clean_name(row.get("lm_name"))
+    mm_per_m = height_scale(tallest, z_mult * scale, max_height_mm)
     if detail is not None and not detail.empty:
-        detail = _assign_detail_heights(detail, detail_mult, scale, curve, overall)
+        detail = _assign_detail_heights(detail, overall * mm_per_m * emphasis)
 
     # With terrain, buildings are draped onto the surface individually, so we must
     # not union footprints into shared height bins (each needs its own ground).
@@ -1162,6 +1193,8 @@ def prepare_tiles(
                 name=name,
                 size_w_mm=tile_w_mm, size_h_mm=tile_h_mm, base_mm=preset["base_mm"],
                 buildings_total=stats[0], heights_mapped=stats[1],
+                vertical_x=overall * mm_per_m / scale, wanted_x=overall * z_mult,
+                tallest_m=tallest_m, tallest_name=tallest_name,
                 water=_open_min_feature(_to_tile_mm(_crop(water_geom, tile_box), tcx, tcy, scale), min_feature_mm),
                 roads=_open_min_feature(_to_tile_mm(_crop(roads_geom, tile_box), tcx, tcy, scale), min_feature_mm),
                 parks=_open_min_feature(_to_tile_mm(_crop(parks_geom, tile_box), tcx, tcy, scale), min_feature_mm),
@@ -1180,7 +1213,7 @@ def prepare_tiles(
                 in_tile = gpd.clip(bulk, tile_box)
                 in_tile = in_tile[in_tile.geometry.geom_type.isin(["Polygon", "MultiPolygon"])]
                 tile.building_bins, roofed = _bin_buildings(
-                    in_tile, tcx, tcy, scale, z_mult, curve, overall,
+                    in_tile, tcx, tcy, scale, overall * mm_per_m,
                     min_feature_mm, union=not use_terrain)
                 tile.detail_buildings = [piece for piece, _ in roofed]
                 tile.detail_roofs = [roof for _, roof in roofed]
@@ -1299,8 +1332,8 @@ def _roof_spec(row, height_mm: float, tcx, tcy, scale) -> RoofSpec | None:
                     across=bool(row.get("roof_across")))
 
 
-def _bin_buildings(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, z_mult, curve,
-                   overall=1.0, min_feature_mm=DEFAULT_MIN_FEATURE_MM, union=True):
+def _bin_buildings(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, mm_per_m,
+                   min_feature_mm=DEFAULT_MIN_FEATURE_MM, union=True):
     """Bulk buildings as ([(height_mm, geometry)], [((0, top_mm, geometry), RoofSpec)]).
 
     ``union=True`` merges overlapping footprints per height bin (flat base, kills
@@ -1315,7 +1348,7 @@ def _bin_buildings(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, z_mult, curve,
         geom = _to_tile_mm(row.geometry, tcx, tcy, scale)
         if geom is None:
             continue
-        height_mm = max(MIN_BUILDING_MM, overall * curve(_as_float(row.get("height_m")) * z_mult * scale))
+        height_mm = max(MIN_BUILDING_MM, _as_float(row.get("height_m")) * mm_per_m)
         roof = _roof_spec(row, height_mm, tcx, tcy, scale)
         if roof is not None:
             geom = _open_min_feature(geom, min_feature_mm)
@@ -1336,23 +1369,11 @@ def _bin_buildings(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, z_mult, curve,
     return entries, roofed
 
 
-def _assign_detail_heights(detail: gpd.GeoDataFrame, mult: float, scale: float, curve, overall: float = 1.0):
-    """Add printed ``pz_b`` / ``pz_t`` (mm) columns to landmark/part features.
-
-    A landmark's overall top follows the map's height curve, but each of its 3D
-    parts is then scaled *proportionally to that landmark's own real height*
-    (``cluster_h_m``), so its silhouette (setbacks, spire) keeps its shape.
-    """
+def _assign_detail_heights(detail: gpd.GeoDataFrame, mm_per_m: float):
+    """Add printed ``pz_b`` / ``pz_t`` (mm), on the same scale as every other building."""
     detail = detail.copy()
-    pz_b = pd.Series(0.0, index=detail.index)
-    pz_t = pd.Series(0.0, index=detail.index)
-    for idx, row in detail.iterrows():
-        h_real = _as_float(row.get("cluster_h_m")) or _as_float(row.get("zt_m")) or 1.0
-        target = overall * curve(h_real * mult * scale)
-        pz_t[idx] = target * (_as_float(row.get("zt_m")) / h_real)
-        pz_b[idx] = target * (max(0.0, _as_float(row.get("zb_m"))) / h_real)
-    detail["pz_b"] = pz_b
-    detail["pz_t"] = pz_t
+    detail["pz_b"] = detail["zb_m"].astype(float).clip(lower=0.0) * mm_per_m
+    detail["pz_t"] = detail["zt_m"].astype(float) * mm_per_m
     return detail
 
 
@@ -1406,6 +1427,7 @@ def _build_tile_detail(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, min_feature_m
             qid = row.get("lm_qid")
             name = row.get("lm_name")
             g = {"geoms": [], "pieces": [], "roofs": [], "zt_max": 0.0,
+                 "vertical_x": _as_float(row.get("pz_t")) / max(_as_float(row.get("zt_m")) * scale, 1e-9),
                  "qid": str(qid) if _truthy(qid) else None,
                  "name": str(name) if _truthy(name) else None}
             groups[key] = g
@@ -1428,6 +1450,6 @@ def _build_tile_detail(in_tile: gpd.GeoDataFrame, tcx, tcy, scale, min_feature_m
             centroid_mm=(float(centroid.x), float(centroid.y)),
             target_height_mm=float(height),
             max_footprint_mm=float(max(maxx - minx, maxy - miny)),
-            footprint_mm=footprint, wall_pieces=g["pieces"], piece_roofs=g["roofs"],
+            vertical_x=g["vertical_x"], footprint_mm=footprint, wall_pieces=g["pieces"], piece_roofs=g["roofs"],
         ))
     return generic, generic_roofs, records

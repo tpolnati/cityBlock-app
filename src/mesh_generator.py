@@ -558,7 +558,8 @@ def _build_landmark(lm: LandmarkRecord, ground: float, clip, *,
                 target_height_mm=lm.target_height_mm,
                 base_top_mm=ground,
                 embed_mm=EMBED_MM,
-                max_footprint_mm=lm.max_footprint_mm * 1.6,
+                max_footprint_mm=lm.max_footprint_mm * 1.25,
+                vertical_x=lm.vertical_x,
             )
             if placed is not None and len(placed.faces) > 0:
                 return [placed], f"{lm.name or lm.qid}: {source}"
