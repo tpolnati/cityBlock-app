@@ -212,11 +212,11 @@ design** as two extra STLs, downloadable right next to the city tile:
 
 | Part | What it is | How to print |
 |---|---|---|
-| **Frame base** | 150.4 × 200.4 × 14.35 mm tray with a 125 × 175 mm pocket; the tile's 8 mm base sits flush with the top. The 63° front chamfer carries the **city name, engraved** (or raised) at the size and position of the original design. A slot with three locating pins at the back takes the arm. | Upright, as exported. No supports. |
+| **Frame base** | 150.4 × 200.4 × 14.35 mm tray with a 125.6 × 175.6 mm pocket (0.3 mm clearance per side around the tile); the tile's 8 mm base sits flush with the top. The 63° front chamfer carries the **city name, engraved** (or raised) at the size and position of the original design. A slot with three locating pins at the back takes the arm. | Upright, as exported. No supports. |
 | **Light arm** | L-bracket with a Ø 69.85 mm disc over the map for an LED puck light. Its post slides into the base slot (0.3 mm clearance per side) over the pins. | Exported **upside-down** on the flat top of the disc. Print as-is, no supports. |
 
 The design files live in `src/assets/frame/`: `desk_base_blank.stl` is the
-base with its sample name filled in, so each order's name is engraved fresh;
+base with its sample name filled in and its pocket widened 0.3 mm per side, so each order's name is engraved fresh;
 `desk_light_arm.stl` is the arm, used unchanged. To update the design,
 replace those files (same coordinate frame: tile centred at X = Y = 0, front =
 −Y) and adjust the measured constants at the top of `src/frame_generator.py`.

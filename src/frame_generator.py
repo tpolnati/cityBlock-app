@@ -4,7 +4,8 @@ own V2 frame design.
 The kit is three prints that slot together without tools:
 
 1. **City tile** (from ``mesh_generator``): 125 x 175 mm, 8 mm base. It
-   drops into the frame's pocket and sits flush with the frame top.
+   drops into the frame's 125.6 x 175.6 mm pocket (0.3 mm clearance per
+   side) and sits flush with the frame top.
 2. **Frame base** (``assets/frame/desk_base_blank.stl``): a 150.4 x 200.4 x
    14.35 mm tray. Its front edge is a 63.4 degree chamfer that carries the
    city name, engraved (as in the original "Seattle" design) or raised. The
@@ -15,7 +16,8 @@ The kit is three prints that slot together without tools:
    pins, with a 69.85 mm disc over the map centre for an LED puck light.
 
 The base asset is the original design with its "Seattle" engraving filled
-back to a clean chamfer, so each order's name is engraved fresh at the same
+back to a clean chamfer and its pocket widened by 0.3 mm per side (the
+original was an exact 125 x 175 mm, too tight for a printed tile), so each order's name is engraved fresh at the same
 depth, letter height and position. The arm is used exactly as designed; it
 is exported flipped onto the flat top of its disc so it prints with no
 supports. All STLs are watertight (manifold boolean engine).
@@ -44,7 +46,7 @@ ARM_ASSET = ASSET_DIR / "desk_light_arm.stl"
 PLA_G_PER_CM3 = 1.24
 
 # --- Geometry of the V2 design (measured from the design files) -------------
-DESIGN_MAP_MM = (125.0, 175.0)     # tile pocket, X x Y
+DESIGN_MAP_MM = (125.0, 175.0)     # tile that fits the pocket, X x Y
 POCKET_FLOOR_Z = 6.35              # pocket floor; 8 mm tile base sits flush with the top
 FRAME_TOP_Z = 14.35
 # Front chamfer in the (Y, Z) plane: bottom edge -> top edge (then a fillet).
