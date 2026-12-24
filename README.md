@@ -41,12 +41,12 @@ Then in the browser:
 
 1. Type a **location** (e.g. `Trastevere, Rome` or `1600 Amphitheatre Pkwy`).
 2. Set a **radius** in metres (denser/urban areas work best).
-3. Choose a **preset** (see below).
-4. Click **📡 Fetch Map Data** and confirm the 2D preview looks right.
-5. Adjust the **Z-axis multiplier** and toggles, then click **🧱 Generate STL(s)**.
-6. **Download** each tile.
+3. Choose a **product** (see below); you can switch any time after loading.
+4. Click **Load map**. The white outline on the map is the area that prints.
+5. Adjust the settings, then click **Generate model**.
+6. Turn the model around in the 3D preview, then **download** each STL.
 
-> ℹ️ Adjusting the Z-multiplier (or any 3D option) recomputes **only the mesh** —
+> ℹ️ Adjusting the building height (or any 3D option) recomputes **only the mesh** —
 > the OSM data is cached and is never re-downloaded.
 
 ---
@@ -55,9 +55,9 @@ Then in the browser:
 
 | Preset | Tier | Tile size | Base | Z-mult | Output |
 |---|---|---|---|---|---|
-| **The Desk Block** | 1 | 125 × 175 mm | 8.0 mm | 2.5× | 1 STL |
-| **10×10 Standard Backlit** | 2 | 250 × 250 mm | 2.5 mm | 3.5× | 1 STL |
-| **20×20 Mega Map Tile** | 3 | 250 × 250 mm | 2.5 mm | 3.0× | 4 STLs (500 × 500 mm map sliced into a flush 2 × 2 grid) |
+| **Desk Block** | 1 | 125 × 175 mm | 8.0 mm | 2.5× | 1 STL |
+| **10×10 Backlit** | 2 | 250 × 250 mm | 2.5 mm | 3.5× | 1 STL |
+| **20×20 Mega** | 3 | 250 × 250 mm | 2.5 mm | 3.0× | 4 STLs (500 × 500 mm map sliced into a flush 2 × 2 grid) |
 
 All presets include **buildings + waterways + roads + parks**. Tiers 2 and 3 use
 a thin base for LED backlighting; Tier 1 uses a thick solid base for a desk piece.
@@ -77,7 +77,7 @@ Burj Khalifa should be won't do. The app handles this with three mechanisms:
   carrying a `wikidata`/`wikipedia` reference, having a notable `building` value
   (cathedral, stadium, tower…), or simply very tall are flagged as landmarks.
   They're kept at full footprint fidelity (little/no simplification) and never
-  merged into their neighbours. They're highlighted **gold** in the 2D preview.
+  merged into their neighbours.
 - **Standalone attractions.** Many icons aren't *buildings* in OSM — the Statue
   of Liberty, obelisks, memorials and statues are tagged `historic`/`man_made`/
   `tourism` on a point or small polygon. These are fetched separately, given a
@@ -88,7 +88,7 @@ Burj Khalifa should be won't do. The app handles this with three mechanisms:
   radius or centre the search on the attraction to include it.*
 - **Printable height with preserved silhouette.** A landmark's parts are scaled
   *proportionally to that building's own height*, and the overall top is bounded
-  by **Max relief height** via a smooth `tanh` knee. So an 828 m tower tops out
+  by **Tallest feature** via a smooth `tanh` knee. So an 828 m tower tops out
   at (say) 50 mm instead of printing a metre tall — while the 200 / 450 / 650 m
   setbacks keep their exact ratios and the spire still reads as the spire. Small
   buildings nearby stay near true-to-scale.
@@ -101,19 +101,19 @@ Burj Khalifa should be won't do. The app handles this with three mechanisms:
 | **High** (default) | on | on | light on landmarks | Most maps — sharp landmarks, fast bulk |
 | **Maximum** | on | on | none | Hero pieces; every node preserved |
 
-The **Landmark emphasis ×** slider adds extra height to landmarks/parts so they
-tower further above the city; **Max relief height** caps the tallest feature so
+The **Landmark height ×** slider adds extra height to landmarks/parts so they
+tower further above the city; **Tallest feature** caps the tallest feature so
 prints stay sensible. Changing any of these recomputes the mesh only — no refetch.
 
 **Overall exaggeration ×** scales *every* building and landmark height by the same
 factor, so their **relative proportions are preserved** (unlike the Z-multiplier,
 which — with the soft cap — compresses the tallest features). Pair it with a high
-**Max relief height** for close-to-true-scale proportions across the whole map.
+**Tallest feature** for close-to-true-scale proportions across the whole map.
 
 ### Detailed landmark models (recognisable icons)
 
 OSM extrusion alone can't make the Burj Khalifa *look* like the Burj Khalifa. Turn
-on **"Fetch real 3D models for landmarks"** and the app downloads a genuinely
+on **"Download real landmark models"** and the app downloads a genuinely
 detailed model for each detected landmark and stitches it into the city at the
 right place and a printable height. Sources are tried best-first:
 
@@ -186,7 +186,7 @@ stay printable.
 
 ### Minimum printable feature
 
-**Min printable feature (mm)** removes anything too thin to print — hairline
+**Thinnest feature (mm)** removes anything too thin to print — hairline
 sliver buildings, one-pixel roads, thin tabs left by cropping. It's a
 morphological *opening* (erode by half the width, then dilate back), so
 sub-threshold slivers and spikes disappear while everything at or above the
@@ -207,7 +207,7 @@ that weld deck-to-ground and snip off if you'd rather print with slicer supports
 
 ### Modular desk frame kit (Desk Block)
 
-With **The Desk Block** preset, Generate also produces the shop's **V2 frame
+With **Desk Block** selected, Generate also produces the shop's **V2 frame
 design** as two extra STLs, downloadable right next to the city tile:
 
 | Part | What it is | How to print |
@@ -224,7 +224,7 @@ replace those files (same coordinate frame: tile centred at X = Y = 0, front =
 ### Terrain / elevation
 
 By default the ground is flat (which backlights most evenly). Turn on **"Add
-real terrain / elevation"** and the app downloads a Digital Elevation Model,
+real hills"** and the app downloads a Digital Elevation Model,
 builds a **topographic base**, and **drapes the city onto the hills** — so
 places like San Francisco, Rome or Lisbon actually read as hilly.
 
@@ -232,8 +232,8 @@ places like San Francisco, Rome or Lisbon actually read as hilly.
   30 m, then Open-Elevation as fallback) — no key, cached.
 - **Draping:** each building/landmark sits on the ground height at its footprint;
   water, roads and parks are laid as thin layers that follow the surface.
-- **Controls:** **Terrain exaggeration ×** (real relief is subtle at map scale)
-  and **Max terrain relief (mm)** to keep prints sensible. The lowest ground
+- **Controls:** **Hill exaggeration ×** (real relief is subtle at map scale)
+  and **Tallest hill (mm)** to keep prints sensible. The lowest ground
   still keeps a solid base thickness, and the result stays watertight.
 - **Tiling:** the Tier-3 mega map samples terrain at exact tile edges, so the
   four tiles line up seamlessly.
@@ -244,7 +244,8 @@ places like San Francisco, Rome or Lisbon actually read as hilly.
 ## Project structure
 
 ```
-app.py                       Streamlit UI, session state, preset logic, fetch + export flow
+app.py                       Streamlit page: location, settings panel, preview stage, downloads
+.streamlit/config.toml       colours, font, light and dark themes
 src/
   osm_fetcher.py             OSM retrieval, validation, dynamic UTM projection (cached)
   terrain.py                 DEM fetch (elevation API) + per-tile heightmap (cached)
@@ -255,6 +256,8 @@ src/
   mesh_generator.py          trimesh: base/terrain solid, extrusion, carving, draping,
                              model injection, weld, centering, STL export
   frame_generator.py         modular desk frame kit: name-plate base + plug-in light arm
+  map_preview.py             2D map preview as SVG, with the product's crop outlined
+  viewer.py / viewer.html    in-browser WebGL 3D preview
 requirements.txt
 ```
 
@@ -264,13 +267,23 @@ detail, height or model options recomputes the mesh only — never the OSM data.
 
 ---
 
+### How it stays fast
+
+- Heavy geo and mesh libraries load in the background after the page appears.
+- Map servers are raced: if one is silent for 10 s, the next is asked too
+  (`osm_fetcher.HEDGE_AFTER_S`). The nearby-landmark lookup never holds up the page.
+- Settings are a Streamlit fragment, so a slider reruns only its own panel.
+- Both previews are drawn by the browser instead of matplotlib.
+
+---
+
 ## 3D printing notes
 
 - **Orientation:** print flat, as exported — the bottom is flush at `Z = 0` and
   the model is centered at `X = 0, Y = 0`.
 - **Watertight / manifold:** by default tiles are assembled by fast
   concatenation with buildings embedded `0.2 mm` into the base (slicer-safe).
-  Enable **"Weld into single manifold"** for a true boolean union if your slicer
+  Enable **"Weld into one solid"** for a true boolean union if your slicer
   is strict — it's slower but yields a single closed solid.
 - **Carved features:** water and roads are recessed into the base top as
   negative space (depth capped at `1.2 mm` or 60% of base thickness). Toggle

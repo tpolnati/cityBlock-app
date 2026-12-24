@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#1a222b;color:#dfe6ed;font:500 13px/1.3 "Hanken Grotesk",system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:pan-y;outline:none}
+canvas:active{cursor:grabbing}
+canvas:focus-visible{box-shadow:inset 0 0 0 2px #8bb8ec}
+.bar{position:absolute;left:12px;right:12px;bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.grp{display:flex;background:#28323d;border-radius:8px;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;min-width:40px;height:36px;padding:0 12px;cursor:pointer}
+button:hover{background:#34404d}
+button:focus-visible{outline:2px solid #8bb8ec;outline-offset:-2px}
+button[aria-pressed=true]{background:#dfe6ed;color:#17212b}
+.push{margin-left:auto}
+#msg{position:absolute;inset:0;display:grid;place-items:center;padding:24px;text-align:center}
+@media (max-width:480px){button{padding:0 9px;min-width:34px}.bar{gap:6px;left:8px;right:8px}}
+[hidden]{display:none!important}
+</style></head><body>
+<canvas id="c" tabindex="0" role="img" aria-label="3D preview of the generated model. Drag or use the arrow keys to rotate."></canvas>
+<div id="msg">Loading 3D preview…</div>
+<div class="bar">
+  <div class="grp" id="toggles"></div>
+  <div class="grp push"><button id="top">Top</button><button id="front">Front</button><button id="home">Reset</button></div>
+  <div class="grp"><button id="out" aria-label="Zoom out">−</button><button id="in" aria-label="Zoom in">+</button></div>
+</div>
+<script>
+const META=__META__, DATA="__DATA__";
+const msg=document.getElementById('msg'), cv=document.getElementById('c');
+const VS=`#version 300 es
+precision highp float;
+layout(location=0) in vec3 a;uniform vec3 lo,sc,off;uniform mat4 vp;out vec3 w;
+void main(){w=lo+a*sc+off;gl_Position=vp*vec4(w,1.);}`;
+const FS=`#version 300 es
+precision highp float;
+in vec3 w;uniform vec3 col,eye,lamp;uniform vec2 zr;uniform float lit;out vec4 o;
+void main(){
+ vec3 n=normalize(cross(dFdx(w),dFdy(w)));vec3 v=normalize(eye-w);if(dot(n,v)<0.)n=-n;
+ float occ=mix(.62,1.,smoothstep(zr.x,zr.y,w.z));if(n.z>.9)occ=mix(occ,1.,.35);
+ float key=max(dot(n,normalize(vec3(-.45,-.6,.75))),0.),fill=max(dot(n,normalize(vec3(.8,.25,.35))),0.);
+ vec3 day=vec3(.34,.37,.41)+key*vec3(.66,.64,.60)+fill*vec3(.14,.17,.22);
+ vec3 L=lamp-w;float d=length(L);
+ vec3 night=vec3(.13,.15,.19)+key*vec3(.10,.12,.15)+max(dot(n,L/d),0.)*vec3(1.35,1.08,.72)/(1.+pow(d/95.,2.));
+ vec3 c=col*mix(day,night,lit)*occ;o=vec4(pow(min(c,1.),vec3(1./1.6)),1.);}`;
+let gl,U={},parts=[],show={},lit=0,yaw,pitch,dist,tgt=[0,0,0],fit=1,queued=false;
+const sub=(a,b)=>a.map((x,i)=>x-b[i]),dot=(a,b)=>a.reduce((s,x,i)=>s+x*b[i],0),
+ cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],
+ norm=a=>{const l=Math.hypot(...a)||1;return a.map(x=>x/l)};
+function mul(a,b){const r=new Float32Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++)for(let k=0;k<4;k++)r[j*4+i]+=a[k*4+i]*b[j*4+k];return r}
+function eyeDir(){return[Math.cos(pitch)*Math.sin(yaw),-Math.cos(pitch)*Math.cos(yaw),Math.sin(pitch)]}
+function basis(){const f=eyeDir(),r=[Math.cos(yaw),Math.sin(yaw),0];return[r,cross(f,r),f]}
+function frame(){let lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9];
+ for(const p of parts)if(show[p.group])for(let i=0;i<3;i++){lo[i]=Math.min(lo[i],p.lo[i]+p.off[i]);hi[i]=Math.max(hi[i],p.lo[i]+p.off[i]+p.scale[i])}
+ tgt=lo.map((x,i)=>(x+hi[i])/2);const a=cv.clientWidth/cv.clientHeight||1,t=Math.tan(.3);let m=0;
+ const [r,u,f]=basis();
+ for(let i=0;i<8;i++){const q=sub([i&1?hi[0]:lo[0],i&2?hi[1]:lo[1],i&4?hi[2]:lo[2]],tgt);
+  m=Math.max(m,Math.abs(dot(q,u))/(t*.92)+dot(q,f),Math.abs(dot(q,r))/(t*a*.96)+dot(q,f))}
+ fit=dist=m}
+function home(){yaw=-.5;pitch=.62;frame();draw()}
+function draw(){if(!queued){queued=true;requestAnimationFrame(paint)}}
+function paint(){queued=false;if(!gl)return;
+ const px=Math.min(devicePixelRatio||1,2),W=Math.round(cv.clientWidth*px),H=Math.round(cv.clientHeight*px);if(!W||!H)return;
+ if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
+ gl.viewport(0,0,W,H);gl.clearColor(...(lit?[.055,.071,.09]:[.102,.133,.169]),1);gl.clear(16640);
+ const [r,u,f]=basis(),e=tgt.map((x,i)=>x+f[i]*dist),n=Math.max(dist/60,.5),F=dist*6,t=1/Math.tan(.3);
+ const V=new Float32Array([r[0],u[0],f[0],0,r[1],u[1],f[1],0,r[2],u[2],f[2],0,-dot(r,e),-dot(u,e),-dot(f,e),1]);
+ const P=new Float32Array([t*H/W,0,0,0,0,t,0,0,0,0,(F+n)/(n-F),-1,0,0,2*F*n/(n-F),0]);
+ gl.uniformMatrix4fv(U.vp,false,mul(P,V));gl.uniform3fv(U.eye,e);gl.uniform3fv(U.lamp,META.lamp||[0,0,200]);gl.uniform1f(U.lit,lit);
+ for(const p of parts)if(show[p.group]){gl.uniform3fv(U.lo,p.lo);gl.uniform3fv(U.sc,p.scale);gl.uniform3fv(U.off,p.off);
+  gl.uniform3fv(U.col,p.color);gl.uniform2fv(U.zr,p.shade);gl.bindVertexArray(p.vao);gl.drawElements(gl.TRIANGLES,p.nf,gl.UNSIGNED_INT,0)}}
+function zoom(k){dist=Math.min(Math.max(dist*k,fit*.12),fit*3);draw()}
+function toggle(label,on,fn){const b=document.createElement('button');b.textContent=label;b.setAttribute('aria-pressed',on);
+ b.onclick=()=>{const v=b.getAttribute('aria-pressed')!=='true';b.setAttribute('aria-pressed',v);fn(v)};document.getElementById('toggles').append(b);return b}
+(async()=>{
+ gl=cv.getContext('webgl2',{antialias:true,preserveDrawingBuffer:false});
+ if(!gl||!window.DecompressionStream)throw 0;
+ const raw=Uint8Array.from(atob(DATA),c=>c.charCodeAt(0));
+ const buf=await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+ const setup=()=>{
+ const pr=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,VS],[gl.FRAGMENT_SHADER,FS]]){const h=gl.createShader(t);gl.shaderSource(h,s);gl.compileShader(h);gl.attachShader(pr,h)}
+ gl.linkProgram(pr);if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw gl.getProgramInfoLog(pr);gl.useProgram(pr);
+ for(const k of['lo','sc','off','vp','col','eye','lamp','zr','lit'])U[k]=gl.getUniformLocation(pr,k);
+ gl.enable(gl.DEPTH_TEST);
+ parts=META.parts.map(p=>{const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Uint16Array(buf,p.v,p.nv*4),gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.UNSIGNED_SHORT,true,8,0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(buf,p.f,p.nf),gl.STATIC_DRAW);
+  if(!(p.group in show))show[p.group]=true;return{...p,vao}})};
+ setup();cv.addEventListener('webglcontextlost',e=>e.preventDefault());cv.addEventListener('webglcontextrestored',()=>{setup();draw()});
+ if('frame'in show){toggle('Frame',true,v=>{show.frame=v;frame();draw()});document.getElementById('toggles').style.gap='1px';toggle('Lamp',false,v=>{lit=v?1:0;draw()})}
+ else document.getElementById('toggles').hidden=true;
+ msg.hidden=true;home();
+ new ResizeObserver(()=>{const k=dist/fit;frame();dist=fit*k;draw()}).observe(cv);
+ const pts=new Map();let active=false,pinch=0;
+ cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);active=true;pinch=0};
+ cv.onpointerup=cv.onpointercancel=e=>{pts.delete(e.pointerId);pinch=0};
+ cv.onpointerleave=()=>{if(!pts.size)active=false};
+ cv.onpointermove=e=>{const p=pts.get(e.pointerId);if(!p)return;const dx=e.clientX-p[0],dy=e.clientY-p[1];pts.set(e.pointerId,[e.clientX,e.clientY]);
+  if(pts.size===2){const[a,b]=[...pts.values()],d=Math.hypot(a[0]-b[0],a[1]-b[1]);if(pinch)zoom(pinch/d);pinch=d;return}
+  if(e.shiftKey||e.buttons&2){const[r,u]=basis(),k=dist*.62/cv.clientHeight;tgt=tgt.map((x,i)=>x-r[i]*dx*k+u[i]*dy*k)}
+  else{yaw-=dx*.008;pitch=Math.min(1.565,Math.max(-.2,pitch+dy*.008))}draw()};
+ cv.oncontextmenu=e=>e.preventDefault();
+ // Wheel zooms only once the model has been grabbed, so page scrolling isn't trapped.
+ cv.addEventListener('wheel',e=>{if(active||e.ctrlKey){e.preventDefault();zoom(Math.exp(e.deltaY*.0012))}},{passive:false});
+ cv.onkeydown=e=>{const k={ArrowLeft:()=>yaw+=.12,ArrowRight:()=>yaw-=.12,ArrowUp:()=>pitch=Math.min(1.565,pitch+.1),ArrowDown:()=>pitch=Math.max(-.2,pitch-.1),'+':()=>zoom(.85),'=':()=>zoom(.85),'-':()=>zoom(1.18)}[e.key];if(k){e.preventDefault();k();draw()}};
+ const by=(id,f)=>document.getElementById(id).onclick=f;
+ by('home',home);by('in',()=>zoom(.8));by('out',()=>zoom(1.25));
+ by('top',()=>{yaw=0;pitch=1.565;frame();draw()});by('front',()=>{yaw=0;pitch=.12;frame();draw()});
+})().catch(()=>{msg.hidden=false;document.querySelector('.bar').hidden=true;msg.textContent="This browser can't show the 3D preview. Your STL files are ready to download below."});
+</script></body></html>

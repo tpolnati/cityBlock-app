@@ -26,7 +26,6 @@ centred at X=0, Y=0; -Y is the front (name side) and +Y the back (arm side).
 
 from __future__ import annotations
 
-import io
 import math
 from dataclasses import dataclass, field
 from functools import lru_cache, reduce
@@ -273,59 +272,3 @@ def build_frame_kit(spec: FrameSpec) -> list[FramePart]:
             assembled=arm_asm,
         ),
     ]
-
-
-def assembly_preview_png(spec: FrameSpec, parts: list[FramePart],
-                         tile: trimesh.Trimesh | None = None) -> bytes:
-    """Small isometric render of the assembled kit (matplotlib, no GPU)."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
-
-    fig = plt.figure(figsize=(5, 5))
-    ax = fig.add_subplot(111, projection="3d")
-    light = np.array([0.4, -0.7, 0.6])
-    light /= np.linalg.norm(light)
-    tris, cols = [], []
-
-    def draw(m, rgb, max_edge=8.0):
-        # Collected into ONE Poly3DCollection so faces depth-sort across parts;
-        # big faces are subdivided so the painter's sort stays correct.
-        if m is None or len(m.faces) == 0:
-            return
-        if len(m.faces) < 60000:
-            vtx, fcs = trimesh.remesh.subdivide_to_size(m.vertices, m.faces, max_edge=max_edge)
-            m = trimesh.Trimesh(vtx, fcs, process=False)
-        shade = 0.45 + 0.55 * np.clip(m.face_normals @ light, 0, 1)
-        tris.append(m.triangles)
-        cols.append(np.clip(np.outer(shade, rgb), 0, 1))
-
-    for p in parts:
-        draw(p.assembled, np.array([0.22, 0.22, 0.24]))
-    if tile is not None and len(tile.faces):
-        t = tile.copy()
-        if len(t.faces) > 60000:
-            lo, hi = t.bounds   # keep the preview snappy: tile as its outline block
-            t = _box(lo[0], hi[0], lo[1], hi[1], 0, 10.0)
-        t.apply_translation((0, 0, POCKET_FLOOR_Z))
-        draw(t, np.array([0.95, 0.95, 0.93]))
-    puck = _cyl(LIGHT_DISC_D / 2 - 5, LIGHT_DISC_BOTTOM_Z - 12, LIGHT_DISC_BOTTOM_Z, sections=48)
-    draw(puck, np.array([1.0, 0.98, 0.85]))
-    ax.add_collection3d(Poly3DCollection(np.vstack(tris), facecolors=np.vstack(cols),
-                                         edgecolors="none", linewidths=0))
-
-    allb = np.vstack([p.assembled.bounds for p in parts])
-    lo, hi = allb.min(axis=0), allb.max(axis=0)
-    span = (hi - lo).max()
-    mid = (hi + lo) / 2
-    ax.set_xlim(mid[0] - span / 2, mid[0] + span / 2)
-    ax.set_ylim(mid[1] - span / 2, mid[1] + span / 2)
-    ax.set_zlim(0, span)
-    ax.view_init(elev=22, azim=-62)
-    ax.set_axis_off()
-    fig.tight_layout()
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
-    plt.close(fig)
-    return buf.getvalue()

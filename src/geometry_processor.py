@@ -88,17 +88,17 @@ DETAIL_LEVELS: dict[str, dict] = {
     "Standard": {
         "use_parts": False, "landmarks": False,
         "simplify_bulk": 0.30, "simplify_detail": 0.30,
-        "blurb": "Fast. Flat-topped building prisms; no 3D landmark detail.",
+        "blurb": "Fastest. Flat-topped buildings, no landmark detail.",
     },
     "High": {
         "use_parts": True, "landmarks": True,
         "simplify_bulk": 0.20, "simplify_detail": 0.05,
-        "blurb": "Landmarks kept sharp; skyscraper setbacks via building:part.",
+        "blurb": "Sharp landmarks, with skyscraper setbacks. Right for most maps.",
     },
     "Maximum": {
         "use_parts": True, "landmarks": True,
         "simplify_bulk": 0.10, "simplify_detail": 0.0,
-        "blurb": "Every node preserved. Highest fidelity, most triangles.",
+        "blurb": "Every outline point kept. Largest files.",
     },
 }
 DEFAULT_DETAIL_LEVEL = "High"

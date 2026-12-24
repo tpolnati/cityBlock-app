@@ -22,6 +22,7 @@ import io
 import math
 from dataclasses import dataclass, field
 
+import mapbox_earcut as earcut
 import numpy as np
 import trimesh
 
@@ -101,32 +102,78 @@ def _iter_polys(geom):
             yield from _iter_polys(g)
 
 
+def _prism_arrays(poly, height: float, z0: float):
+    """(vertices, faces) of one closed prism, or None if it can't be triangulated.
+
+    Side walls are built from the edges the triangulation uses exactly once, so
+    the caps and walls always share the same outline and the solid is closed.
+    """
+    rings = [np.asarray(r.coords)[:-1, :2] for r in (poly.exterior, *poly.interiors)]
+    rings = [np.round(r, 7) for r in rings if len(r) >= 3]   # weld near-duplicate nodes
+    xy, inverse = np.unique(np.vstack(rings), axis=0, return_inverse=True)
+    tris = earcut.triangulate_float64(
+        np.vstack(rings), np.cumsum([len(r) for r in rings]).astype(np.uint32)
+    ).reshape(-1, 3)
+    tris = inverse.reshape(-1)[tris].astype(np.int64)
+
+    # Drop only collapsed triangles. Flat ones (three collinear nodes) must stay:
+    # they connect the outline, and removing them would open a hairline gap.
+    tris = tris[(tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])]
+    if len(tris) == 0:
+        return None
+    a, b, c = xy[tris[:, 0]], xy[tris[:, 1]], xy[tris[:, 2]]
+    area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    if area.sum() < 0:                                    # earcut winds all one way
+        tris = tris[:, ::-1]
+
+    n = len(xy)
+    edges = tris[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    forward = edges[:, 0] * n + edges[:, 1]
+    backward = edges[:, 1] * n + edges[:, 0]
+    rim = edges[~np.isin(forward, backward)]
+    p, q = rim[:, 0], rim[:, 1]
+    faces = np.vstack([
+        tris[:, ::-1],                                    # bottom, facing down
+        tris + n,                                         # top, facing up
+        np.column_stack([p, q, q + n]),
+        np.column_stack([p, q + n, p + n]),
+    ])
+    verts = np.vstack([
+        np.column_stack([xy, np.full(n, z0)]),
+        np.column_stack([xy, np.full(n, z0 + height)]),
+    ])
+    return verts, faces
+
+
 def _extrude(geom, height: float, z0: float = 0.0):
     """Extrude a (Multi)Polygon to a given height, optionally lifted to ``z0``.
 
-    Returns a single concatenated ``Trimesh`` or ``None``. Individual polygon
-    failures are skipped so one bad ring can't sink the tile.
+    Returns a single ``Trimesh`` or ``None``. Individual polygon failures are
+    skipped so one bad ring can't sink the tile. The arrays are assembled
+    directly: one Trimesh object per building was most of the build time.
     """
     if height <= 0:
         return None
-    meshes = []
+    verts, faces, offset = [], [], 0
     for poly in _iter_polys(geom):
         if poly.area <= 0:
             continue
-        poly = poly.buffer(0)            # heal self-touching rings
-        for clean in _iter_polys(poly):
+        # Heal self-touching rings (skipped for clean footprints, i.e. nearly all).
+        for clean in _iter_polys(poly if poly.is_valid else poly.buffer(0)):
             if clean.area <= 0:
                 continue
             try:
-                m = trimesh.creation.extrude_polygon(clean, height)
+                prism = _prism_arrays(clean, height, z0)
             except Exception:            # noqa: BLE001 - degenerate triangulation
                 continue
-            if z0:
-                m.apply_translation([0.0, 0.0, z0])
-            meshes.append(m)
-    if not meshes:
+            if prism is None:
+                continue
+            verts.append(prism[0])
+            faces.append(prism[1] + offset)
+            offset += len(prism[0])
+    if not verts:
         return None
-    return trimesh.util.concatenate(meshes)
+    return trimesh.Trimesh(np.vstack(verts), np.vstack(faces), process=False)
 
 
 def _base_plate(width_mm: float, height_mm: float, thickness_mm: float) -> trimesh.Trimesh:

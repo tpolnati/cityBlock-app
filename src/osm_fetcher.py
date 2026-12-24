@@ -20,7 +20,7 @@ Design notes
 from __future__ import annotations
 
 import math
-import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -54,9 +54,9 @@ OVERPASS_ENDPOINTS = [
     "https://overpass.kumi.systems/api",
     "https://maps.mail.ru/osm/tools/overpass/api",
 ]
-# osmnx settings are process-global; serialise fetches so concurrent sessions
-# don't flip the endpoint under each other.
-_OVERPASS_LOCK = threading.Lock()
+# If a server hasn't answered after this long, ask the next mirror as well and
+# take whichever replies first (one overloaded server no longer stalls a fetch).
+HEDGE_AFTER_S = 10.0
 
 
 class OverpassUnavailableError(RuntimeError):
@@ -65,6 +65,14 @@ class OverpassUnavailableError(RuntimeError):
 
 class _ServerFailed(Exception):
     """One Overpass server failed this attempt (busy, rate-limited, timed out)."""
+
+
+def _cache_key(url_base: str, data: dict) -> str:
+    """The URL osmnx's on-disk cache files a query under."""
+    import requests
+
+    url = url_base.rstrip("/") + "/interpreter"
+    return str(requests.Request("GET", url, params=data).prepare().url)
 
 
 def _overpass_post(url_base: str, data: dict) -> dict:
@@ -78,10 +86,7 @@ def _overpass_post(url_base: str, data: dict) -> dict:
     from osmnx import _http
 
     url = url_base.rstrip("/") + "/interpreter"
-    prepared = str(requests.Request("GET", url, params=data).prepare().url)
-    cached = _http._retrieve_from_cache(prepared)
-    if isinstance(cached, dict):
-        return cached
+    prepared = _cache_key(url_base, data)
     host = url.split("/")[2]
     try:
         resp = requests.post(url, data=data, timeout=ox.settings.requests_timeout,
@@ -101,13 +106,56 @@ def _overpass_post(url_base: str, data: dict) -> dict:
     return j
 
 
+def _overpass_race(data: dict, *, expect_data: bool = False) -> dict:
+    """Ask the mirrors for one query and return the first usable answer.
+
+    The next mirror is tried as soon as one fails, or alongside it after
+    ``HEDGE_AFTER_S`` seconds of silence. ``expect_data``: an empty answer only
+    counts once EVERY mirror agrees the area is empty. Raises ``_ServerFailed``
+    when no usable answer came back.
+    """
+    from osmnx import _http
+
+    for url in OVERPASS_ENDPOINTS:
+        cached = _http._retrieve_from_cache(_cache_key(url, data))
+        if isinstance(cached, dict) and (cached.get("elements") or not expect_data):
+            return cached
+
+    errors: list[str] = []
+    empty = None
+    empties = 0
+    queue = list(OVERPASS_ENDPOINTS)
+    pool = ThreadPoolExecutor(max_workers=len(queue), thread_name_prefix="overpass")
+    try:
+        running = {pool.submit(_overpass_post, queue.pop(0), data)}
+        while running:
+            done, running = wait(running, timeout=HEDGE_AFTER_S if queue else None,
+                                 return_when=FIRST_COMPLETED)
+            for fut in done:
+                try:
+                    reply = fut.result()
+                except _ServerFailed as exc:
+                    errors.append(str(exc))
+                    continue
+                if reply.get("elements") or not expect_data:
+                    return reply
+                empty, empties = reply, empties + 1
+            if queue:
+                running = set(running) | {pool.submit(_overpass_post, queue.pop(0), data)}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)   # don't wait for slow losers
+    if empties == len(OVERPASS_ENDPOINTS):
+        return empty
+    raise _ServerFailed("; ".join(errors) or "no response")
+
+
 def _osmnx_overpass_request(data):
-    """Drop-in for osmnx's request: same server choice, but fail fast.
+    """Drop-in for osmnx's request that races the mirrors and fails fast.
 
     osmnx's own version sleeps 55 s and retries *forever* on 429/502/504, which
     on a shared, rate-limited cloud IP looks like an endless spinner.
     """
-    return _overpass_post(ox.settings.overpass_url, data)
+    return _overpass_race(data, expect_data=True)
 
 
 from osmnx import _overpass as _ox_overpass  # noqa: E402
@@ -300,43 +348,21 @@ def _layer(gdf: gpd.GeoDataFrame, tags: dict) -> gpd.GeoDataFrame:
     return gdf[mask.fillna(False)].copy()
 
 
-def _fetch_features(lat: float, lon: float, radius_m: float, tags: dict, *,
-                    expect_data: bool = False) -> tuple[gpd.GeoDataFrame, str | None]:
-    """Fetch features (EPSG:4326) with ONE query, falling back across mirrors.
+def _fetch_features(lat: float, lon: float, radius_m: float,
+                    tags: dict) -> tuple[gpd.GeoDataFrame, str | None]:
+    """Fetch features (EPSG:4326) with ONE query, raced across the mirrors.
 
-    Returns ``(gdf, error)``. ``error`` is None on success (including a
-    genuinely empty area) and a short message when every server failed.
-    ``expect_data``: an empty answer moves on to the next mirror before
-    concluding the area really is empty.
+    Returns ``(gdf, error)``. ``error`` is None on success (including an area
+    every server agrees is empty) and a short message when the servers failed.
     """
-    errors: list[str] = []
-    empty_answers = 0
-    with _OVERPASS_LOCK:
-        for url in OVERPASS_ENDPOINTS:
-            ox.settings.overpass_url = url
-            try:
-                gdf = ox.features_from_point((lat, lon), tags=tags, dist=radius_m)
-            except InsufficientResponseError:
-                empty_answers += 1
-                if expect_data:
-                    continue
-                return _clean(None), None
-            except _ServerFailed as exc:
-                errors.append(str(exc))
-                continue
-            except Exception as exc:  # noqa: BLE001 - parse errors etc.
-                errors.append(f"{url.split('/')[2]}: {type(exc).__name__}")
-                continue
-            finally:
-                ox.settings.overpass_url = OVERPASS_ENDPOINTS[0]
-            gdf = _clean(gdf)
-            if gdf.empty and expect_data:
-                empty_answers += 1
-                continue
-            return gdf, None
-    if empty_answers == len(OVERPASS_ENDPOINTS):
+    try:
+        return _clean(ox.features_from_point((lat, lon), tags=tags, dist=radius_m)), None
+    except InsufficientResponseError:
         return _clean(None), None
-    return _clean(None), "; ".join(errors) or "no response"
+    except _ServerFailed as exc:
+        return _clean(None), str(exc)
+    except Exception as exc:  # noqa: BLE001 - parse errors etc.
+        return _clean(None), type(exc).__name__
 
 
 def _project(gdf: gpd.GeoDataFrame, utm_crs: str) -> gpd.GeoDataFrame:
@@ -351,7 +377,7 @@ def _project(gdf: gpd.GeoDataFrame, utm_crs: str) -> gpd.GeoDataFrame:
 # ---------------------------------------------------------------------------
 # Top-level cached fetch
 # ---------------------------------------------------------------------------
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=12)   # bounded: cloud RAM is small
 def fetch_map_data(lat: float, lon: float, radius_m: float) -> MapData:
     """Fetch + project all map layers for a point. Cached on (lat, lon, radius).
 
@@ -366,7 +392,7 @@ def fetch_map_data(lat: float, lon: float, radius_m: float) -> MapData:
     # ONE combined Overpass request for every layer (was five): one queue slot,
     # one round-trip, one parse. Layers are split locally by their tags.
     all_tags = _merge_tags(BUILDING_TAGS, WATER_TAGS, ROAD_TAGS, PARK_TAGS, ATTRACTION_TAGS)
-    everything, err = _fetch_features(lat, lon, radius_m, all_tags, expect_data=True)
+    everything, err = _fetch_features(lat, lon, radius_m, all_tags)
     if err:
         # Raising (rather than returning empty data) keeps the failure OUT of
         # st.cache_data, so simply clicking Fetch again retries the servers.
@@ -422,16 +448,6 @@ def _compass(lat1, lon1, lat2, lon2) -> str:
     return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((brng + 22.5) % 360 // 45)]
 
 
-def _overpass_raw(query: str) -> dict | None:
-    """Run a raw Overpass QL query across the mirrors (bounded); None on failure."""
-    for url in OVERPASS_ENDPOINTS:
-        try:
-            return _overpass_post(url, {"data": query})
-        except _ServerFailed:
-            continue
-    return None
-
-
 @st.cache_data(show_spinner=False)
 def nearby_attractions(lat: float, lon: float, outer_radius_m: float) -> list[dict]:
     """Notable (named + Wikidata-linked) attractions within ``outer_radius_m``.
@@ -451,7 +467,7 @@ def nearby_attractions(lat: float, lon: float, outer_radius_m: float) -> list[di
     )
     query = f"[out:json][timeout:60];({clauses});out tags center;"
     try:
-        data = _overpass_raw(query)
+        data = _overpass_race({"data": query})
     except Exception:  # noqa: BLE001
         return []
     if not data:
